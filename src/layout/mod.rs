@@ -83,6 +83,14 @@ pub struct Layout {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Splines {
+    Spline,
+    Line,
+    Polyline,
+    None,
+}
+
 pub(crate) fn attr_f64(v: Option<&str>) -> Option<f64> {
     v.and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|x| x.is_finite())
@@ -99,6 +107,7 @@ pub(crate) fn attr_bool(v: Option<&str>) -> Option<bool> {
 pub(crate) struct Settings {
     pub nodesep: f64,
     pub ranksep: f64,
+    pub splines: Splines,
     pub ordering_out: bool,
 }
 
@@ -251,6 +260,12 @@ fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
 
 fn settings(g: &Graph) -> Settings {
     let a = &g.attrs;
+    let splines = match a.get("splines").map(|s| s.to_ascii_lowercase()) {
+        Some(s) if s == "line" || s == "false" || s == "no" => Splines::Line,
+        Some(s) if s == "polyline" || s == "ortho" => Splines::Polyline,
+        Some(s) if s == "none" || s.is_empty() => Splines::None,
+        _ => Splines::Spline,
+    };
     let ranksep = a
         .get("ranksep")
         .and_then(|v| {
@@ -265,6 +280,7 @@ fn settings(g: &Graph) -> Settings {
             .map(|x| (x * 72.0).max(0.02 * 72.0))
             .unwrap_or(18.0),
         ranksep,
+        splines,
         ordering_out: a
             .get("ordering")
             .is_some_and(|o| o.eq_ignore_ascii_case("out")),

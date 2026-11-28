@@ -1,9 +1,10 @@
-//! Edge drawing: each edge is a polyline through the virtual nodes that reserve
-//! its place in every rank it crosses, written as straight Bezier segments. Then
-//! everything is clipped at node boundaries and given arrowheads.
+//! Edge routing (section 5): each edge gets a corridor of boxes through the ranks,
+//! a shortest polyline through the corridor (funnel algorithm), and a piecewise
+//! Bezier fitted inside the corridor. Then everything is clipped at node
+//! boundaries and given arrowheads.
 
-use super::order::LGraph;
-use super::{Arrow, Ctx, EdgeLayout, Layout, NodeLayout, Point, attr_bool, attr_f64};
+use super::order::{LGraph, LKind};
+use super::{Arrow, Ctx, EdgeLayout, Layout, NodeLayout, Point, Splines, attr_bool, attr_f64};
 use crate::graph::{Attrs, NodeId};
 use crate::shapes::{self, Kind};
 
@@ -33,6 +34,85 @@ fn dist(a: P, b: P) -> f64 {
     len(sub(a, b))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoxR {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
+
+/// Shortest path from `start` to `end` through horizontal portals (funnel algorithm).
+/// Portals are (left x, right x, y) with increasing y.
+fn funnel(start: P, end: P, portals: &[(f64, f64, f64)]) -> Vec<P> {
+    // Portal endpoints as (left, right) points from the walker's view going down:
+    // with this triangle-area sign convention the left side is the smaller x.
+    let mut lefts = vec![start];
+    let mut rights = vec![start];
+    for &(x0, x1, y) in portals {
+        lefts.push(P::new(x0, y));
+        rights.push(P::new(x1, y));
+    }
+    lefts.push(end);
+    rights.push(end);
+    let tri = |a: P, b: P, c: P| (c.x - a.x) * (b.y - a.y) - (b.x - a.x) * (c.y - a.y);
+    let eq = |a: P, b: P| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9;
+    let mut path = vec![start];
+    let (mut apex, mut left, mut right) = (start, lefts[0], rights[0]);
+    let (mut li, mut ri) = (0usize, 0usize);
+    let mut i = 1;
+    let n = lefts.len();
+    let mut guard = 0;
+    while i < n {
+        guard += 1;
+        if guard > 10 * n + 100 {
+            break;
+        }
+        let (l, r) = (lefts[i], rights[i]);
+        // Update right vertex.
+        if tri(apex, right, r) <= 0.0 {
+            if eq(apex, right) || tri(apex, left, r) > 0.0 {
+                right = r;
+                ri = i;
+            } else {
+                // Right crosses left: left becomes new apex.
+                path.push(left);
+                apex = left;
+                let ai = li;
+                left = apex;
+                right = apex;
+                li = ai;
+                ri = ai;
+                i = ai + 1;
+                continue;
+            }
+        }
+        // Update left vertex.
+        if tri(apex, left, l) >= 0.0 {
+            if eq(apex, left) || tri(apex, right, l) < 0.0 {
+                left = l;
+                li = i;
+            } else {
+                path.push(right);
+                apex = right;
+                let ai = ri;
+                left = apex;
+                right = apex;
+                li = ai;
+                ri = ai;
+                i = ai + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if !eq(*path.last().unwrap(), end) {
+        path.push(end);
+    }
+    path.dedup_by(|a, b| eq(*a, *b));
+    path
+}
+
 fn bez_point(c: &[P], t: f64) -> P {
     let mt = 1.0 - t;
     let a = mt * mt * mt;
@@ -52,6 +132,91 @@ fn split(c: &[P], t: f64) -> ([P; 4], [P; 4]) {
     let (p012, p123) = (lerp(p01, p12), lerp(p12, p23));
     let m = lerp(p012, p123);
     ([c[0], p01, p012, m], [m, p123, p23, c[3]])
+}
+
+fn inside_boxes(boxes: &[BoxR], p: P) -> bool {
+    const EPS: f64 = 0.5;
+    boxes
+        .iter()
+        .any(|b| p.y >= b.y0 - EPS && p.y <= b.y1 + EPS && p.x >= b.x0 - EPS && p.x <= b.x1 + EPS)
+}
+
+fn cubic_fits(c: &[P], boxes: &[BoxR]) -> bool {
+    (1..20).all(|k| inside_boxes(boxes, bez_point(c, k as f64 / 20.0)))
+}
+
+/// Fits a piecewise cubic through `path` that stays inside `boxes`.
+fn fit(path: &[P], t0: P, t1: P, boxes: &[BoxR], out: &mut Vec<P>) {
+    let (p0, p3) = (path[0], path[path.len() - 1]);
+    let d = dist(p0, p3);
+    for k in [1.0, 0.6, 0.3, 0.1] {
+        let c = [
+            p0,
+            add(p0, mul(t0, d * k / 3.0)),
+            sub(p3, mul(t1, d * k / 3.0)),
+            p3,
+        ];
+        if cubic_fits(&c, boxes) {
+            out.extend_from_slice(&c[1..]);
+            return;
+        }
+    }
+    if path.len() == 2 {
+        // The straight segment of the shortest path always stays inside.
+        out.extend_from_slice(&[
+            add(p0, mul(sub(p3, p0), 1.0 / 3.0)),
+            add(p0, mul(sub(p3, p0), 2.0 / 3.0)),
+            p3,
+        ]);
+        return;
+    }
+    // Split at the path vertex farthest from the chord.
+    let chord = sub(p3, p0);
+    let mut best = 1;
+    let mut bd = -1.0;
+    for (i, &p) in path.iter().enumerate().take(path.len() - 1).skip(1) {
+        let v = sub(p, p0);
+        let dd = (v.x * chord.y - v.y * chord.x).abs();
+        if dd > bd {
+            bd = dd;
+            best = i;
+        }
+    }
+    let tm = norm(sub(path[best + 1], path[best - 1]));
+    fit(&path[..=best], t0, tm, boxes, out);
+    fit(&path[best..], tm, t1, boxes, out);
+}
+
+/// Routes a polyline through boxes and fits a spline; returns Bezier control points.
+fn route(start: P, end: P, boxes: &[BoxR], splines: Splines) -> Vec<P> {
+    let mut portals = Vec::new();
+    for w in boxes.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let x0 = a.x0.max(b.x0);
+        let x1 = a.x1.min(b.x1);
+        let (x0, x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        portals.push((x0, x1, a.y1));
+    }
+    let path = funnel(start, end, &portals);
+    match splines {
+        // Straight when that stays in the corridor, else bend around nodes.
+        Splines::Line => {
+            let l = line_bezier(&[start, end]);
+            if cubic_fits(&l, boxes) {
+                l
+            } else {
+                line_bezier(&path)
+            }
+        }
+        Splines::Polyline => line_bezier(&path),
+        _ => {
+            let mut out = vec![path[0]];
+            let t0 = norm(sub(path[1], path[0]));
+            let t1 = norm(sub(path[path.len() - 1], path[path.len() - 2]));
+            fit(&path, t0, t1, boxes, &mut out);
+            out
+        }
+    }
 }
 
 /// Straight segments as degenerate cubics.
@@ -278,22 +443,100 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let g = ctx.g;
     let nr = lg.ranks.len();
     let mut above = vec![0.0f64; nr];
+    let mut below = vec![0.0f64; nr];
     let mut ry = vec![0.0f64; nr];
     for nd in &lg.nodes {
         above[nd.rank] = above[nd.rank].max(nd.ht_above);
+        below[nd.rank] = below[nd.rank].max(nd.ht_below);
         ry[nd.rank] = nd.y;
     }
+    let minx = lg.nodes.iter().map(|n| n.x - n.lw).fold(0.0, f64::min) - 1000.0;
+    let maxx = lg.nodes.iter().map(|n| n.x + n.rw).fold(0.0, f64::max) + 1000.0;
     let mut edges: Vec<EdgeLayout> = vec![EdgeLayout::default(); g.edges.len()];
 
+    // Horizontal room for a virtual node: up to its neighbors.
+    let bound = |v: usize, left: bool| -> f64 {
+        let nd = &lg.nodes[v];
+        let row = &lg.ranks[nd.rank];
+        let i = nd.order;
+        let j = if left {
+            i.checked_sub(1)
+        } else {
+            (i + 1 < row.len()).then_some(i + 1)
+        };
+        let Some(j) = j else {
+            return if left { minx } else { maxx };
+        };
+        let u = row[j];
+        let un = &lg.nodes[u];
+        match un.kind {
+            LKind::Virtual => (un.x + nd.x) / 2.0,
+            _ => {
+                if left {
+                    un.x + un.rw + 2.0
+                } else {
+                    un.x - un.lw - 2.0
+                }
+            }
+        }
+    };
+
+    // Inter-rank boxes span the whole drawing.
+    let rank_gap_box = |r: usize, x: f64| -> BoxR {
+        BoxR {
+            x0: minx.min(x - 1.0),
+            x1: maxx.max(x + 1.0),
+            y0: ry[r] + below[r],
+            y1: ry[r + 1] - above[r + 1],
+        }
+    };
+
     for chain in &lg.chains {
-        // A polyline through the chain: the virtual nodes reserved a slot for the
-        // edge in every rank it crosses.
-        let path: Vec<P> = chain
-            .nodes
-            .iter()
-            .map(|&v| P::new(lg.nodes[v].x, lg.nodes[v].y))
-            .collect();
-        let base = line_bezier(&path);
+        let (u, w) = (chain.nodes[0], chain.nodes[chain.nodes.len() - 1]);
+        let (ud, wd) = (&lg.nodes[u], &lg.nodes[w]);
+        let start = P::new(ud.x, ud.y);
+        let end = P::new(wd.x, wd.y);
+        // The end boxes span the free space up to the rank neighbors, so edges can
+        // approach a node from any angle instead of through its corners.
+        let mut bx: Vec<BoxR> = Vec::new();
+        bx.push(BoxR {
+            x0: bound(u, true).min(start.x - 1.0),
+            x1: bound(u, false).max(start.x + 1.0),
+            y0: start.y,
+            y1: ud.y + below[ud.rank],
+        });
+        for k in 1..chain.nodes.len() {
+            let v = chain.nodes[k];
+            let r = lg.nodes[v].rank;
+            bx.push(rank_gap_box(r - 1, lg.nodes[v].x));
+            if k + 1 < chain.nodes.len() {
+                let vn = &lg.nodes[v];
+                let (mut x0, mut x1) = (bound(v, true), bound(v, false));
+                if x0 > vn.x - 1.0 {
+                    x0 = vn.x - 1.0;
+                }
+                if x1 < vn.x + 1.0 {
+                    x1 = vn.x + 1.0;
+                }
+                bx.push(BoxR {
+                    x0,
+                    x1,
+                    y0: ry[r] - above[r],
+                    y1: ry[r] + below[r],
+                });
+            }
+        }
+        bx.push(BoxR {
+            x0: bound(w, true).min(end.x - 1.0),
+            x1: bound(w, false).max(end.x + 1.0),
+            y0: wd.y - above[wd.rank],
+            y1: end.y,
+        });
+        let base = if ctx.s.splines == Splines::None {
+            Vec::new()
+        } else {
+            route(start, end, &bx, ctx.s.splines)
+        };
         let k = chain.edges.len();
         for (i, &e) in chain.edges.iter().enumerate() {
             let mut pts = base.clone();
@@ -329,7 +572,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             let (s, d) = (&lg.nodes[ed.tail], &lg.nodes[ed.head]);
             let a = P::new(s.x, s.y);
             let b = P::new(d.x, d.y);
-            let pts = if adjacent && i == 0 {
+            let mut pts = if adjacent && i == 0 {
                 line_bezier(&[a, b])
             } else {
                 // Arc above the rank, higher for each further edge.
@@ -338,6 +581,9 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 let lift = (ry[rank] - top) * 4.0 / 3.0;
                 vec![a, P::new(a.x, a.y - lift), P::new(b.x, b.y - lift), b]
             };
+            if ctx.s.splines == Splines::None {
+                pts.clear();
+            }
             edges[e] = EdgeLayout {
                 points: pts,
                 ..Default::default()
@@ -364,7 +610,11 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 (nd.x + w / 2.0 * 0.6, nd.y + dy),
             ];
             edges[e] = EdgeLayout {
-                points: raw.iter().map(|&(x, y)| P::new(x, y)).collect(),
+                points: if ctx.s.splines == Splines::None {
+                    Vec::new()
+                } else {
+                    raw.iter().map(|&(x, y)| P::new(x, y)).collect()
+                },
                 ..Default::default()
             };
         }
@@ -498,4 +748,43 @@ fn ctx_loop_widths(lg: &LGraph, ctx: &Ctx) -> Vec<f64> {
         w[*n] = lg.nodes[*n].rw - ctx.nodes[*n].width / 2.0;
     }
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn funnel_straight_and_bent() {
+        // Wide portals: straight line.
+        let p = funnel(
+            P::new(0.0, 0.0),
+            P::new(10.0, 100.0),
+            &[(-50.0, 50.0, 30.0), (-50.0, 50.0, 60.0)],
+        );
+        assert_eq!(p.len(), 2);
+        // A narrow portal to the right forces a bend.
+        let p = funnel(P::new(0.0, 0.0), P::new(0.0, 100.0), &[(40.0, 60.0, 50.0)]);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!((p[1].x - 40.0).abs() < 1e-9);
+        let p = funnel(
+            P::new(0.0, 0.0),
+            P::new(0.0, 100.0),
+            &[(-60.0, -40.0, 50.0)],
+        );
+        assert!((p[1].x + 40.0).abs() < 1e-9, "{p:?}");
+        // Several portals: only the binding one bends the path.
+        let portals = [
+            (3.0, 57.0, 18.0),
+            (-1e3, 1e3, 36.0),
+            (80.0, 90.0, 50.0),
+            (-1e3, 1e3, 70.0),
+            (83.0, 137.0, 82.0),
+        ];
+        let p = funnel(P::new(30.0, 0.0), P::new(110.0, 100.0), &portals);
+        assert_eq!(
+            p,
+            vec![P::new(30.0, 0.0), P::new(80.0, 50.0), P::new(110.0, 100.0)]
+        );
+    }
 }

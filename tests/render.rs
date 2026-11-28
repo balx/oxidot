@@ -101,3 +101,47 @@ fn unknown_values_warn_but_render() {
     assert!(err.contains("unknown shape blob"), "{err}");
     assert!(err.contains("nosuchcolor is not a known color"), "{err}");
 }
+
+fn bez(c: &[oxidot::layout::Point], t: f64) -> (f64, f64) {
+    let mt = 1.0 - t;
+    let (a, b, cc, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+    (
+        a * c[0].x + b * c[1].x + cc * c[2].x + d * c[3].x,
+        a * c[0].y + b * c[1].y + cc * c[2].y + d * c[3].y,
+    )
+}
+
+fn samples(pts: &[oxidot::layout::Point]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for seg in pts.windows(4).step_by(3) {
+        for k in 0..=24 {
+            out.push(bez(seg, k as f64 / 24.0));
+        }
+    }
+    out
+}
+
+#[test]
+fn edges_do_not_cross_other_nodes() {
+    for f in graphs() {
+        let g = oxidot::parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let lay = oxidot::layout(&g);
+        for (ei, e) in g.edges.iter().enumerate() {
+            for (x, y) in samples(&lay.edges[ei].points) {
+                for (ni, n) in lay.nodes.iter().enumerate() {
+                    if ni == e.tail || ni == e.head || n.width < 8.0 {
+                        continue;
+                    }
+                    // The inner 70% of the node box is inside any shape.
+                    let (hw, hh) = (n.width * 0.35, n.height * 0.35);
+                    let inside = (x - n.pos.x).abs() < hw && (y - n.pos.y).abs() < hh;
+                    assert!(
+                        !inside,
+                        "{f:?}: edge {ei} crosses node {}",
+                        g.nodes[ni].name
+                    );
+                }
+            }
+        }
+    }
+}
