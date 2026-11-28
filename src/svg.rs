@@ -1002,6 +1002,69 @@ pub fn render(g: &Graph, lay: &Layout, warnings: &mut Vec<String>) -> String {
     if let Some(l) = &lay.label {
         w.label(l, g.attrs.get("fontcolor"));
     }
+    // Clusters.
+    for (i, c) in lay.clusters.iter().enumerate() {
+        let sg = &g.subgraphs[c.subgraph];
+        let a = &sg.attrs;
+        let st = parse_style(a.get("style"));
+        let id = format!("clust{}", i + 1);
+        writeln!(
+            w.out,
+            "<g id=\"{id}\" class=\"cluster\">\n<title>{}</title>",
+            escape_title(&sg.name)
+        )
+        .ok();
+        let link = link_open(&mut w, a, &id, &sg.name);
+        if !st.invis {
+            let r = c.rect;
+            let pencolor = a
+                .get("pencolor")
+                .or(a.get("color"))
+                .unwrap_or("black")
+                .to_string();
+            let fill_spec = a
+                .get("fillcolor")
+                .or(a.get("color"))
+                .or(a.get("bgcolor"))
+                .unwrap_or("lightgrey")
+                .to_string();
+            let fill = if st.filled {
+                w.fill(
+                    &fill_spec,
+                    &id,
+                    r.x,
+                    r.x + r.width,
+                    r.y + r.height / 2.0,
+                    st.radial,
+                )
+            } else if let Some(bg) = a.get("bgcolor") {
+                let bg = bg.to_string();
+                w.paint("fill", &bg)
+            } else {
+                " fill=\"none\"".to_string()
+            };
+            let stroke = w.paint("stroke", &pencolor);
+            let penwidth = attr_f64(a.get("penwidth")).unwrap_or(1.0);
+            let extra = w.stroke_attrs(&st, penwidth);
+            if st.rounded {
+                let p = rounded_path(r.x, r.y, r.width, r.height, 12.0);
+                w.path(&p, &fill, &stroke, &extra);
+            } else {
+                let pts = [
+                    Point::new(r.x, r.y + r.height),
+                    Point::new(r.x, r.y),
+                    Point::new(r.x + r.width, r.y),
+                    Point::new(r.x + r.width, r.y + r.height),
+                ];
+                w.polygon(&pts, &fill, &stroke, &extra);
+            }
+            if let Some(l) = &c.label {
+                w.label(l, a.get("fontcolor"));
+            }
+        }
+        link_close(&mut w, link);
+        writeln!(w.out, "</g>").ok();
+    }
     // Nodes, each followed by the edges whose endpoints have both been drawn.
     let mut edges_at: Vec<Vec<usize>> = vec![Vec::new(); g.nodes.len()];
     for (i, e) in g.edges.iter().enumerate() {

@@ -182,6 +182,20 @@ pub fn json(g: &Graph, lay: &Layout) -> String {
         }
         out.push('}');
     }
+    out.push_str("\n  ],\n  \"clusters\": [");
+    for (i, c) in lay.clusters.iter().enumerate() {
+        write!(
+            out,
+            "{}\n    {{\"name\": {}, \"x\": {}, \"y\": {}, \"width\": {}, \"height\": {}}}",
+            if i > 0 { "," } else { "" },
+            js(&g.subgraphs[c.subgraph].name),
+            num(c.rect.x),
+            num(c.rect.y),
+            num(c.rect.width),
+            num(c.rect.height)
+        )
+        .ok();
+    }
     out.push_str("\n  ]\n}\n");
     out
 }

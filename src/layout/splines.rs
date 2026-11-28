@@ -4,9 +4,10 @@
 //! orientation, clipped at node boundaries and given arrowheads.
 
 use super::order::{LGraph, LKind, port_offset, port_rect, split_port};
+use super::position::{CBox, cluster_boxes};
 use super::{
-    Arrow, Ctx, EdgeLayout, Label, LabelLayout, Layout, NodeLayout, Point, RankDir, Splines,
-    attr_bool, attr_f64, make_label, node_font,
+    Arrow, ClusterLayout, Ctx, EdgeLayout, Label, LabelLayout, Layout, NodeLayout, Point, RankDir,
+    Rect, Splines, attr_bool, attr_f64, make_label, node_font,
 };
 use crate::graph::{Attrs, EdgeId, NodeId};
 use crate::label::Subst;
@@ -619,6 +620,7 @@ fn label_at(label: Label, pos: P) -> LabelLayout {
 pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let orient = Orient(ctx.s.rankdir);
     let g = ctx.g;
+    let boxes = cluster_boxes(&ctx, &lg);
     let nr = lg.ranks.len();
     let mut above = vec![0.0f64; nr];
     let mut below = vec![0.0f64; nr];
@@ -632,7 +634,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let maxx = lg.nodes.iter().map(|n| n.x + n.rw).fold(0.0, f64::max) + 1000.0;
     let mut edges: Vec<EdgeLayout> = vec![EdgeLayout::default(); g.edges.len()];
 
-    // Horizontal room for a virtual node: up to its neighbors.
+    // Horizontal room for a virtual node: up to its neighbors (or their clusters).
     let bound = |v: usize, left: bool| -> f64 {
         let nd = &lg.nodes[v];
         let row = &lg.ranks[nd.rank];
@@ -646,9 +648,24 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             return if left { minx } else { maxx };
         };
         let u = row[j];
+        let (pv, pu) = (&lg.paths[v], &lg.paths[u]);
+        let k = pv.iter().zip(pu.iter()).take_while(|(a, b)| a == b).count();
+        if let Some(&c) = pu.get(k) {
+            let b = &boxes[c];
+            if b.used {
+                return if left { b.x1 + 2.0 } else { b.x0 - 2.0 };
+            }
+        }
+        if let Some(&c) = pv.get(k) {
+            let b = &boxes[c];
+            if b.used {
+                // v is inside a cluster that u is not in: stay inside the cluster.
+                return if left { b.x0 + 2.0 } else { b.x1 - 2.0 };
+            }
+        }
         let un = &lg.nodes[u];
         match un.kind {
-            LKind::Virtual => (un.x + nd.x) / 2.0,
+            LKind::Virtual | LKind::Skeleton => (un.x + nd.x) / 2.0,
             _ => {
                 if left {
                     un.x + un.rw + 2.0
@@ -659,7 +676,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         }
     };
 
-    // Inter-rank boxes span the whole drawing.
+    // Inter-rank boxes are bounded by clusters the edge is not part of.
     let rank_gap_box = |r: usize, x: f64| -> BoxR {
         BoxR {
             x0: minx.min(x - 1.0),
@@ -1022,10 +1039,47 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         let st = edge_style(&ctx, &ed.attrs);
         let (tc, tclip) = node_clip(&ctx, ed.tail, ed.attrs.get("tailport"));
         let (hc, hclip) = node_clip(&ctx, ed.head, ed.attrs.get("headport"));
-        if st.tail_clip {
+        // compound=true: lhead/ltail clip the edge at a cluster's box instead.
+        let cluster_clip = |key: &str, n: NodeId| -> Option<(P, Clip)> {
+            if !ctx.s.compound {
+                return None;
+            }
+            let name = ed.attrs.get(key)?;
+            let c = ctx
+                .clusters
+                .iter()
+                .position(|c| g.subgraphs[c.subgraph].name == name)?;
+            if !ctx.cluster_path(ctx.nodes[n].cluster).contains(&c) || !boxes[c].used {
+                return None;
+            }
+            let b = &boxes[c];
+            let (p0, p1) = (
+                orient.map(P::new(b.x0, b.y0)),
+                orient.map(P::new(b.x1, b.y1)),
+            );
+            let (x0, x1, y0, y1) = (
+                p0.x.min(p1.x),
+                p0.x.max(p1.x),
+                p0.y.min(p1.y),
+                p0.y.max(p1.y),
+            );
+            let c = P::new((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+            Some((
+                c,
+                Clip {
+                    kind: ClipKind::Rect(-hw, -hh, hw, hh),
+                },
+            ))
+        };
+        if let Some((c, clip)) = cluster_clip("ltail", ed.tail) {
+            clip_start(&mut el.points, c, &clip);
+        } else if st.tail_clip {
             clip_start(&mut el.points, add(real_pos[ed.tail], tc), &tclip);
         }
-        if st.head_clip {
+        if let Some((c, clip)) = cluster_clip("lhead", ed.head) {
+            clip_end(&mut el.points, c, &clip);
+        } else if st.head_clip {
             clip_end(&mut el.points, add(real_pos[ed.head], hc), &hclip);
         }
         drop_degenerate(&mut el.points);
@@ -1173,6 +1227,52 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         placed.push((c.x - w / 2.0, c.y - h / 2.0, c.x + w / 2.0, c.y + h / 2.0));
     }
 
+    // Clusters.
+    let mut clusters: Vec<ClusterLayout> = Vec::new();
+    for (c, cl) in ctx.clusters.iter().enumerate() {
+        let b: &CBox = &boxes[c];
+        if !b.used {
+            continue;
+        }
+        let (p0, p1) = (
+            orient.map(P::new(b.x0, b.y0)),
+            orient.map(P::new(b.x1, b.y1)),
+        );
+        let rect = Rect {
+            x: p0.x.min(p1.x),
+            y: p0.y.min(p1.y),
+            width: (p1.x - p0.x).abs(),
+            height: (p1.y - p0.y).abs(),
+        };
+        let a = &g.subgraphs[cl.subgraph].attrs;
+        let label = cl.label.clone().map(|t| {
+            let (w, h) = t.size();
+            let just = a.get("labeljust").unwrap_or("c");
+            let x = if just.starts_with('l') {
+                rect.x + 8.0 + w / 2.0
+            } else if just.starts_with('r') {
+                rect.x + rect.width - 8.0 - w / 2.0
+            } else {
+                rect.x + rect.width / 2.0
+            };
+            let top = match ctx.s.rankdir {
+                RankDir::BT => !cl.label_top,
+                _ => cl.label_top,
+            };
+            let y = if top {
+                rect.y + (h + 8.0) / 2.0
+            } else {
+                rect.y + rect.height - (h + 8.0) / 2.0
+            };
+            label_at(t, P::new(x, y))
+        });
+        clusters.push(ClusterLayout {
+            subgraph: cl.subgraph,
+            rect,
+            label,
+        });
+    }
+
     // Bounding box.
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut grow = |x: f64, y: f64| {
@@ -1194,6 +1294,10 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 n.pos.y + ext.y + hh * ext.y.signum(),
             );
         }
+    }
+    for c in &clusters {
+        grow(c.rect.x - 8.0, c.rect.y);
+        grow(c.rect.x + c.rect.width + 8.0, c.rect.y + c.rect.height);
     }
     for e in &edges {
         for p in &e.points {
@@ -1286,14 +1390,32 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             shift(&mut l.pos);
         }
     }
+    for c in &mut clusters {
+        c.rect.x -= x0;
+        c.rect.y -= y0;
+        if let Some(l) = &mut c.label {
+            shift(&mut l.pos);
+        }
+    }
     if let Some(l) = &mut label_layout {
         shift(&mut l.pos);
     }
+    // Outermost clusters first, as dot draws them.
+    clusters.sort_by_key(|c| {
+        let mut d = 0;
+        let mut p = g.subgraphs[c.subgraph].parent;
+        while let Some(x) = p {
+            d += 1;
+            p = g.subgraphs[x].parent;
+        }
+        d
+    });
     Layout {
         width: x1 - x0,
         height: y1 - y0,
         nodes,
         edges,
+        clusters,
         label: label_layout,
         warnings: ctx.warnings,
     }

@@ -1,5 +1,6 @@
 //! Layered graph construction (virtual nodes for long edges and edge labels) and
-//! crossing minimization: weighted median sweeps plus transposition (section 3).
+//! crossing minimization: weighted median sweeps plus transposition (section 3),
+//! keeping clusters contiguous and consistently ordered across ranks.
 
 use super::{Ctx, attr_f64};
 use crate::graph::{EdgeId, NodeId};
@@ -9,6 +10,8 @@ pub enum LKind {
     Real(NodeId),
     Virtual,
     Label,
+    /// Placeholder keeping a cluster present on a rank where it has no nodes.
+    Skeleton,
 }
 
 #[derive(Clone, Debug)]
@@ -20,6 +23,7 @@ pub struct LNode {
     pub rw: f64,
     pub ht_above: f64,
     pub ht_below: f64,
+    pub cluster: Option<usize>,
     pub order: usize,
     pub x: f64,
     pub y: f64,
@@ -68,6 +72,12 @@ pub struct LGraph {
     pub loops: Vec<(NodeId, Vec<EdgeId>)>,
     /// Same-rank ordering constraints: (left, right) layered nodes.
     pub constraints: Vec<(usize, usize)>,
+    /// Cluster path (outermost first) per layered node.
+    pub paths: Vec<Vec<usize>>,
+    /// Sort key among siblings per cluster.
+    pub cl_rank: Vec<usize>,
+    /// Left/right cluster bounds from network simplex (layout x), if computed.
+    pub cl_bounds: Vec<Option<(f64, f64)>>,
 }
 
 /// Parses a port like "p1:n" into a port name and compass direction.
@@ -144,6 +154,7 @@ impl LGraph {
         self.nodes.push(n);
         self.out.push(Vec::new());
         self.inn.push(Vec::new());
+        self.paths.push(Vec::new());
         self.nodes.len() - 1
     }
 
@@ -174,9 +185,13 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         flats: Vec::new(),
         loops: Vec::new(),
         constraints: Vec::new(),
+        paths: Vec::new(),
+        cl_rank: (0..ctx.clusters.len()).collect(),
+        cl_bounds: vec![None; ctx.clusters.len()],
     };
     for (n, &r) in ranks.iter().enumerate() {
         let (w, h) = ctx.layout_size(n);
+        let cluster = ctx.nodes[n].cluster;
         lg.add_node(LNode {
             kind: LKind::Real(n),
             rank: r as usize,
@@ -184,12 +199,21 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             rw: w / 2.0,
             ht_above: h / 2.0,
             ht_below: h / 2.0,
+            cluster,
             order: 0,
             x: 0.0,
             y: 0.0,
         });
     }
     let horizontal = ctx.s.rankdir.horizontal();
+    // Rank span of each cluster's real nodes.
+    let mut real_span = vec![(usize::MAX, 0usize); ctx.clusters.len()];
+    for (n, &r) in ranks.iter().enumerate() {
+        for c in ctx.cluster_path(ctx.nodes[n].cluster) {
+            real_span[c].0 = real_span[c].0.min(r as usize);
+            real_span[c].1 = real_span[c].1.max(r as usize);
+        }
+    }
     let mut merge: std::collections::HashMap<(usize, usize), usize> =
         std::collections::HashMap::new();
     let mut loop_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -249,6 +273,24 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         }
         let chain_id = lg.chains.len();
         let (r0, r1) = (ranks[up] as usize, ranks[low] as usize);
+        let lca = ctx.lca(ctx.nodes[up].cluster, ctx.nodes[low].cluster);
+        // A bend stays inside the deepest cluster of either endpoint whose ranks
+        // cover it, so edges leave clusters through their bottom/top like dot.
+        let up_path = ctx.cluster_path(ctx.nodes[up].cluster);
+        let low_path = ctx.cluster_path(ctx.nodes[low].cluster);
+        let cluster_at = |r: usize| -> Option<usize> {
+            let mut best: Option<usize> = lca;
+            for &c in up_path.iter().chain(low_path.iter()) {
+                let (a, b) = real_span[c];
+                if a <= r
+                    && r <= b
+                    && best.is_none_or(|x| ctx.clusters[c].depth > ctx.clusters[x].depth)
+                {
+                    best = Some(c);
+                }
+            }
+            best
+        };
         let mid = (r0 + r1) / 2;
         let mut nodes = vec![up];
         let mut label_node = None;
@@ -279,6 +321,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
                 rw,
                 ht_above: ht,
                 ht_below: ht,
+                cluster: cluster_at(r),
                 order: 0,
                 x: 0.0,
                 y: 0.0,
@@ -351,6 +394,46 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             for w in heads.windows(2) {
                 if w[0] != w[1] {
                     add_constraint(&mut lg, w[0], w[1]);
+                }
+            }
+        }
+    }
+    // Cluster paths and skeleton nodes for ranks where a cluster has no nodes.
+    for v in 0..lg.nodes.len() {
+        lg.paths[v] = ctx.cluster_path(lg.nodes[v].cluster);
+    }
+    let nc = ctx.clusters.len();
+    let mut span = vec![(usize::MAX, 0usize); nc];
+    let mut present = vec![std::collections::HashSet::new(); nc];
+    for v in 0..lg.nodes.len() {
+        let r = lg.nodes[v].rank;
+        for &c in &lg.paths[v] {
+            span[c].0 = span[c].0.min(r);
+            span[c].1 = span[c].1.max(r);
+            present[c].insert(r);
+        }
+    }
+    for c in 0..nc {
+        if span[c].0 == usize::MAX {
+            continue;
+        }
+        for r in span[c].0..=span[c].1 {
+            if !present[c].contains(&r) {
+                let v = lg.add_node(LNode {
+                    kind: LKind::Skeleton,
+                    rank: r,
+                    lw: 0.0,
+                    rw: 0.0,
+                    ht_above: 0.0,
+                    ht_below: 0.0,
+                    cluster: Some(c),
+                    order: 0,
+                    x: 0.0,
+                    y: 0.0,
+                });
+                lg.paths[v] = ctx.cluster_path(Some(c));
+                for &a in &lg.paths[v] {
+                    present[a].insert(r);
                 }
             }
         }
@@ -530,6 +613,76 @@ fn median(mut p: Vec<f64>) -> Option<f64> {
     }
 }
 
+struct Sorter<'a> {
+    lg: &'a LGraph,
+    keys: &'a [Option<f64>],
+    has_clusters: bool,
+}
+
+impl Sorter<'_> {
+    /// Sorts `nodes` (all inside the container at `depth`) keeping clusters contiguous.
+    fn arrange(&self, nodes: &[usize], depth: usize, out: &mut Vec<usize>) {
+        // Items: a node (no members list) or a child cluster with its members.
+        let mut items: Vec<(Option<usize>, usize)> = Vec::with_capacity(nodes.len());
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut cl_item: Vec<(usize, usize)> = Vec::new();
+        for &v in nodes {
+            match self.lg.paths[v].get(depth) {
+                Some(&c) if self.has_clusters => match cl_item.iter().find(|x| x.0 == c) {
+                    Some(&(_, m)) => members[m].push(v),
+                    None => {
+                        cl_item.push((c, members.len()));
+                        items.push((Some(c), members.len()));
+                        members.push(vec![v]);
+                    }
+                },
+                _ => items.push((None, v)),
+            }
+        }
+        let key = |it: &(Option<usize>, usize)| -> Option<f64> {
+            match it.0 {
+                None => self.keys[it.1],
+                Some(_) => {
+                    let (mut sum, mut cnt) = (0.0, 0usize);
+                    for &v in &members[it.1] {
+                        if let Some(k) = self.keys[v] {
+                            sum += k;
+                            cnt += 1;
+                        }
+                    }
+                    (cnt > 0).then(|| sum / cnt as f64)
+                }
+            }
+        };
+        // Sort keyed items into the slots of keyed items; unkeyed items stay put.
+        let item_keys: Vec<Option<f64>> = items.iter().map(key).collect();
+        let slots: Vec<usize> = (0..items.len())
+            .filter(|&i| item_keys[i].is_some())
+            .collect();
+        let mut keyed = slots.clone();
+        keyed.sort_by(|&a, &b| item_keys[a].unwrap().total_cmp(&item_keys[b].unwrap()));
+        let mut perm: Vec<usize> = (0..items.len()).collect();
+        for (slot, src) in slots.iter().zip(keyed) {
+            perm[*slot] = src;
+        }
+        // Child clusters keep their global sibling order.
+        let cslots: Vec<usize> = (0..perm.len())
+            .filter(|&i| items[perm[i]].0.is_some())
+            .collect();
+        let mut cl: Vec<usize> = cslots.iter().map(|&i| perm[i]).collect();
+        cl.sort_by_key(|&i| self.lg.cl_rank[items[i].0.unwrap()]);
+        for (slot, src) in cslots.iter().zip(cl) {
+            perm[*slot] = src;
+        }
+        for i in perm {
+            match items[i].0 {
+                Some(_) => self.arrange(&members[items[i].1], depth + 1, out),
+                None => out.push(items[i].1),
+            }
+        }
+    }
+}
+
 /// Reorders a rank so that same-rank constraints (flat edges) hold, staying as close
 /// as possible to the current order.
 fn apply_constraints(lg: &mut LGraph, r: usize, cons_by_rank: &[Vec<(usize, usize)>]) {
@@ -543,6 +696,10 @@ fn apply_constraints(lg: &mut LGraph, r: usize, cons_by_rank: &[Vec<(usize, usiz
     let mut indeg = vec![0usize; list.len()];
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); list.len()];
     for &(a, b) in cons {
+        // Only constrain nodes in the same innermost container.
+        if lg.nodes[a].cluster != lg.nodes[b].cluster {
+            continue;
+        }
         let (ia, ib) = (idx[&a], idx[&b]);
         succ[ia].push(ib);
         indeg[ib] += 1;
@@ -569,20 +726,50 @@ fn apply_constraints(lg: &mut LGraph, r: usize, cons_by_rank: &[Vec<(usize, usiz
     }
 }
 
-/// Sorts rank r by `keys`: nodes with a key are sorted among the positions of
-/// keyed nodes; nodes without one (no neighbors on that side) stay where they are.
-fn sort_rank(lg: &mut LGraph, r: usize, keys: &[Option<f64>]) {
+fn sort_rank(lg: &mut LGraph, r: usize, keys: &[Option<f64>], has_clusters: bool) {
     let list = lg.ranks[r].clone();
-    let slots: Vec<usize> = (0..list.len())
-        .filter(|&i| keys[list[i]].is_some())
-        .collect();
-    let mut keyed: Vec<usize> = slots.iter().map(|&i| list[i]).collect();
-    keyed.sort_by(|&a, &b| keys[a].unwrap().total_cmp(&keys[b].unwrap()));
-    for (slot, v) in slots.into_iter().zip(keyed) {
-        lg.ranks[r][slot] = v;
+    let mut out = Vec::with_capacity(list.len());
+    Sorter {
+        lg,
+        keys,
+        has_clusters,
     }
+    .arrange(&list, 0, &mut out);
+    lg.ranks[r] = out;
     for (i, &v) in lg.ranks[r].iter().enumerate() {
         lg.nodes[v].order = i;
+    }
+}
+
+/// Recomputes the sibling order of clusters from the barycenter of their members.
+fn update_cluster_order(ctx: &Ctx, lg: &mut LGraph) {
+    let nc = ctx.clusters.len();
+    if nc == 0 {
+        return;
+    }
+    let mut sum = vec![0.0f64; nc];
+    let mut cnt = vec![0usize; nc];
+    for v in 0..lg.nodes.len() {
+        let len = lg.ranks[lg.nodes[v].rank].len().max(1) as f64;
+        let p = lg.nodes[v].order as f64 / len;
+        for &c in &lg.paths[v] {
+            sum[c] += p;
+            cnt[c] += 1;
+        }
+    }
+    let key: Vec<f64> = (0..nc)
+        .map(|c| {
+            if cnt[c] > 0 {
+                sum[c] / cnt[c] as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut idx: Vec<usize> = (0..nc).collect();
+    idx.sort_by(|&a, &b| key[a].total_cmp(&key[b]));
+    for (i, c) in idx.into_iter().enumerate() {
+        lg.cl_rank[c] = i;
     }
 }
 
@@ -650,7 +837,9 @@ fn transpose(lg: &mut LGraph, cons: &std::collections::HashSet<(usize, usize)>, 
             let mut left_of: Option<usize> = None;
             for i in 0..lg.ranks[r].len().saturating_sub(1) {
                 let (v, w) = (lg.ranks[r][i], lg.ranks[r][i + 1]);
-                if !cons.is_empty() && cons.contains(&(v, w)) {
+                if lg.nodes[v].cluster != lg.nodes[w].cluster
+                    || (!cons.is_empty() && cons.contains(&(v, w)))
+                {
                     continue;
                 }
                 if left_of != Some(v) {
@@ -694,19 +883,19 @@ const MIN_QUIT: usize = 8;
 
 /// Minimizes crossings from several initial orders (depth- and breadth-first,
 /// from the sources and from the sinks) and keeps the best result.
-pub fn mincross(lg: &mut LGraph) {
+pub fn mincross(ctx: &Ctx, lg: &mut LGraph) {
     let starts: &[(bool, bool)] = &[(false, false), (true, false), (false, true), (true, true)];
     let run = |&(bfs, bottom): &(bool, bool)| {
         let mut l = lg.clone();
         init_order(&mut l, bfs, bottom);
-        let c = refine(&mut l, MAX_ITER, MIN_QUIT);
-        (c, l.ranks)
+        let c = refine(ctx, &mut l, MAX_ITER, MIN_QUIT);
+        (c, l.ranks, l.cl_rank)
     };
     // The starts are independent: run them on threads where there are threads
     // and the graph is big enough to pay for them. Ties go to the earlier start,
     // so the result does not depend on scheduling.
     let parallel = cfg!(not(target_arch = "wasm32")) && lg.nodes.len() >= 64;
-    let results: Vec<(usize, Vec<Vec<usize>>)> = if parallel {
+    let results: Vec<(usize, Vec<Vec<usize>>, Vec<usize>)> = if parallel {
         std::thread::scope(|sc| {
             let handles: Vec<_> = starts.iter().map(|st| sc.spawn(move || run(st))).collect();
             handles
@@ -726,22 +915,32 @@ pub fn mincross(lg: &mut LGraph) {
         }
         out
     };
-    let (_, ranks) = results
+    let (_, ranks, cl_rank) = results
         .into_iter()
         .reduce(|best, r| if r.0 < best.0 { r } else { best })
         .expect("at least one start");
     lg.ranks = ranks;
+    lg.cl_rank = cl_rank;
     set_orders(lg);
 }
 
 /// Median/transpose iterations from the current order; returns the crossings.
-fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
+fn refine(ctx: &Ctx, lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
+    let has_clusters = !ctx.clusters.is_empty();
     let nranks = lg.ranks.len();
     let mut cons_by_rank: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nranks];
     for &(a, b) in &lg.constraints {
         cons_by_rank[lg.nodes[a].rank].push((a, b));
     }
     let cons: std::collections::HashSet<(usize, usize)> = lg.constraints.iter().copied().collect();
+    // Make clusters contiguous from the initial order.
+    if has_clusters {
+        update_cluster_order(ctx, lg);
+        let keys: Vec<Option<f64>> = lg.nodes.iter().map(|n| Some(n.order as f64)).collect();
+        for r in 0..nranks {
+            sort_rank(lg, r, &keys, true);
+        }
+    }
     for r in 0..nranks {
         apply_constraints(lg, r, &cons_by_rank);
     }
@@ -751,13 +950,17 @@ fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
         flat_nb[f.head].push((f.tail, true));
         flat_nb[f.tail].push((f.head, false));
     }
-    let mut best = lg.ranks.clone();
+    let snapshot = |lg: &LGraph| (lg.ranks.clone(), lg.cl_rank.clone());
+    let mut best = snapshot(lg);
     let mut best_cross = total_crossings(lg);
-    if best_cross == 0 {
+    if best_cross == 0 && !has_clusters {
         return 0;
     }
     let mut stale = 0;
     for iter in 0..max_iter {
+        if has_clusters {
+            update_cluster_order(ctx, lg);
+        }
         let down = iter % 2 == 0;
         let rank_seq: Vec<usize> = if down {
             (1..nranks).collect()
@@ -796,13 +999,13 @@ fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
                     }
                 }
             }
-            sort_rank(lg, r, &keys);
+            sort_rank(lg, r, &keys, has_clusters);
             apply_constraints(lg, r, &cons_by_rank);
         }
         transpose(lg, &cons, iter % 4 >= 2);
         let c = total_crossings(lg);
         if c < best_cross {
-            best = lg.ranks.clone();
+            best = snapshot(lg);
             best_cross = c;
             stale = 0;
         } else {
@@ -812,7 +1015,7 @@ fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
             break;
         }
     }
-    lg.ranks = best;
+    (lg.ranks, lg.cl_rank) = best;
     set_orders(lg);
     transpose(lg, &cons, false);
     total_crossings(lg)

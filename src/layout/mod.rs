@@ -27,6 +27,15 @@ impl Point {
     }
 }
 
+/// An axis-aligned rectangle (top-left corner and size).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// A node or edge label's content.
 #[derive(Clone, Debug)]
 pub enum Label {
@@ -90,6 +99,14 @@ pub struct EdgeLayout {
     pub xlabel: Option<LabelLayout>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ClusterLayout {
+    /// Index into `Graph::subgraphs`.
+    pub subgraph: usize,
+    pub rect: Rect,
+    pub label: Option<LabelLayout>,
+}
+
 /// The result of laying out a graph. Coordinates are in points with the origin at
 /// the top-left of the drawing and y pointing down; `width`/`height` exclude `pad`.
 #[derive(Clone, Debug)]
@@ -100,6 +117,8 @@ pub struct Layout {
     pub nodes: Vec<NodeLayout>,
     /// Indexed by `EdgeId`.
     pub edges: Vec<EdgeLayout>,
+    /// Clusters, outermost first.
+    pub clusters: Vec<ClusterLayout>,
     pub label: Option<LabelLayout>,
     /// Warnings such as unknown attributes values.
     pub warnings: Vec<String>,
@@ -146,6 +165,7 @@ pub(crate) struct Settings {
     pub ranksep: f64,
     pub splines: Splines,
     pub ordering_out: bool,
+    pub compound: bool,
 }
 
 /// Information about one real node used during layout.
@@ -155,14 +175,27 @@ pub(crate) struct NodeInfo {
     /// Final width/height (not swapped for rankdir).
     pub width: f64,
     pub height: f64,
+    pub cluster: Option<usize>,
     /// Extra width on the right for self loops (layout orientation).
     pub loop_width: f64,
+}
+
+/// A cluster during layout.
+pub(crate) struct Cluster {
+    pub subgraph: usize,
+    pub parent: Option<usize>,
+    pub depth: usize,
+    pub label: Option<Label>,
+    pub margin: f64,
+    /// Top-to-bottom placement of the label: true if at the top.
+    pub label_top: bool,
 }
 
 pub(crate) struct Ctx<'a> {
     pub g: &'a Graph,
     pub s: Settings,
     pub nodes: Vec<NodeInfo>,
+    pub clusters: Vec<Cluster>,
     pub warnings: Vec<String>,
     /// Whether ranks are doubled because some edge has a label.
     pub has_edge_labels: bool,
@@ -187,6 +220,31 @@ impl Ctx<'_> {
         } else {
             1.0
         }
+    }
+
+    /// Clusters from outermost to innermost containing node n.
+    pub fn cluster_path(&self, c: Option<usize>) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut cur = c;
+        while let Some(x) = cur {
+            path.push(x);
+            cur = self.clusters[x].parent;
+        }
+        path.reverse();
+        path
+    }
+
+    pub fn lca(&self, a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        let (pa, pb) = (self.cluster_path(a), self.cluster_path(b));
+        let mut res = None;
+        for (x, y) in pa.iter().zip(pb.iter()) {
+            if x == y {
+                res = Some(*x);
+            } else {
+                break;
+            }
+        }
+        res
     }
 }
 
@@ -365,10 +423,65 @@ fn prepare_nodes(g: &Graph, s: &Settings, warnings: &mut Vec<String>) -> Vec<Nod
             label,
             width: w,
             height: h,
+            cluster: None,
             loop_width: 0.0,
         });
     }
     out
+}
+
+fn prepare_clusters(g: &Graph, nodes: &mut [NodeInfo], warnings: &mut Vec<String>) -> Vec<Cluster> {
+    let mut clusters: Vec<Cluster> = Vec::new();
+    // Walk subgraphs depth-first in declaration order, tracking the nearest cluster.
+    fn walk(
+        g: &Graph,
+        sg: usize,
+        parent: Option<usize>,
+        depth: usize,
+        clusters: &mut Vec<Cluster>,
+        nodes: &mut [NodeInfo],
+        warnings: &mut Vec<String>,
+    ) {
+        let sub = &g.subgraphs[sg];
+        let mut here = parent;
+        let mut d = depth;
+        if sub.is_cluster() && !sub.nodes.is_empty() {
+            let a = &sub.attrs;
+            let label = a.get("label").filter(|l| !l.is_empty()).map(|raw| {
+                let font = node_font(a);
+                let subst = Subst {
+                    graph: &sub.name,
+                    ..Default::default()
+                };
+                make_label(raw, font, &subst, warnings)
+            });
+            let id = clusters.len();
+            clusters.push(Cluster {
+                subgraph: sg,
+                parent,
+                depth,
+                label,
+                margin: attr_f64(a.get("margin")).unwrap_or(8.0),
+                label_top: !a.get("labelloc").is_some_and(|l| l.starts_with('b')),
+            });
+            here = Some(id);
+            d += 1;
+            for &n in &sub.nodes {
+                // A node belongs to the first (and deepest) cluster that claims it.
+                let cur = nodes[n].cluster;
+                if cur.is_none() || cur == parent {
+                    nodes[n].cluster = Some(id);
+                }
+            }
+        }
+        for &c in &sub.children {
+            walk(g, c, here, d, clusters, nodes, warnings);
+        }
+    }
+    for &r in &g.roots {
+        walk(g, r, None, 0, &mut clusters, nodes, warnings);
+    }
+    clusters
 }
 
 fn settings(g: &Graph) -> Settings {
@@ -404,6 +517,7 @@ fn settings(g: &Graph) -> Settings {
         ordering_out: a
             .get("ordering")
             .is_some_and(|o| o.eq_ignore_ascii_case("out")),
+        compound: attr_bool(a.get("compound")).unwrap_or(false),
     }
 }
 
@@ -411,7 +525,8 @@ fn settings(g: &Graph) -> Settings {
 pub fn layout(g: &Graph) -> Layout {
     let mut warnings = Vec::new();
     let s = settings(g);
-    let nodes = prepare_nodes(g, &s, &mut warnings);
+    let mut nodes = prepare_nodes(g, &s, &mut warnings);
+    let clusters = prepare_clusters(g, &mut nodes, &mut warnings);
     let has_edge_labels = g
         .edges
         .iter()
@@ -420,12 +535,13 @@ pub fn layout(g: &Graph) -> Layout {
         g,
         s,
         nodes,
+        clusters,
         warnings,
         has_edge_labels,
     };
     let ranks = rank::rank(&ctx);
     let mut lg = order::build(&mut ctx, &ranks);
-    order::mincross(&mut lg);
+    order::mincross(&ctx, &mut lg);
     position::position(&ctx, &mut lg);
     splines::finish(ctx, lg)
 }

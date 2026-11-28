@@ -1,4 +1,9 @@
 //! Rank assignment: rank constraints, cycle breaking, and network simplex.
+//!
+//! By default clusters are ranked recursively like classic dot: each cluster is
+//! ranked on its own, then treated as one unit (with internal rank offsets) by its
+//! parent, which keeps clusters compact. `newrank=true` (or `clusterrank=global`)
+//! ranks all nodes in one problem instead.
 
 use super::ns;
 use super::{Ctx, attr_bool, attr_f64};
@@ -35,6 +40,7 @@ enum Kind {
 }
 
 /// One ranking problem over `n` units.
+#[derive(Default)]
 struct Level {
     n: usize,
     /// (tail, head, minlen, weight)
@@ -187,6 +193,11 @@ pub fn rank(ctx: &Ctx) -> Vec<i32> {
     let g = ctx.g;
     let n = g.nodes.len();
     let scale = if ctx.has_edge_labels { 2 } else { 1 };
+    let global = attr_bool(g.attrs.get("newrank")) == Some(true)
+        || g.attrs
+            .get("clusterrank")
+            .is_some_and(|c| c == "global" || c == "none")
+        || ctx.clusters.is_empty();
     // Edges usable for ranking: (tail, head, minlen, weight).
     let redges: Vec<(NodeId, NodeId, i64, i64)> = g
         .edges
@@ -198,34 +209,144 @@ pub fn rank(ctx: &Ctx) -> Vec<i32> {
             (e.tail, e.head, minlen, weight)
         })
         .collect();
-    let mut level = Level {
-        n,
-        edges: redges.clone(),
-        sets: Vec::new(),
+    // Nearest enclosing cluster of each subgraph (itself if it is one).
+    let sg_cluster: Vec<Option<usize>> = {
+        let mut by_sg = vec![None; g.subgraphs.len()];
+        for (c, cl) in ctx.clusters.iter().enumerate() {
+            by_sg[cl.subgraph] = Some(c);
+        }
+        (0..g.subgraphs.len())
+            .map(|s| {
+                let mut cur = Some(s);
+                while let Some(x) = cur {
+                    if let Some(c) = by_sg[x] {
+                        return Some(c);
+                    }
+                    cur = g.subgraphs[x].parent;
+                }
+                None
+            })
+            .collect()
     };
-    for sg in &g.subgraphs {
-        if let Some(k) = sg.attrs.get("rank").and_then(set_kind)
-            && !sg.nodes.is_empty()
-        {
-            level.sets.push((k, sg.nodes.clone()));
+    if global {
+        let mut level = Level {
+            n,
+            edges: redges.clone(),
+            sets: Vec::new(),
+        };
+        for sg in &g.subgraphs {
+            if let Some(k) = sg.attrs.get("rank").and_then(set_kind)
+                && !sg.nodes.is_empty()
+            {
+                level.sets.push((k, sg.nodes.clone()));
+            }
+        }
+        let mut r = solve(&level, scale);
+        balance(ctx, &redges, &mut r);
+        return r.into_iter().map(|r| r as i32).collect();
+    }
+    let paths: Vec<Vec<usize>> = (0..n)
+        .map(|v| ctx.cluster_path(ctx.nodes[v].cluster))
+        .collect();
+    // Group edges by the deepest cluster containing both endpoints.
+    let nc = ctx.clusters.len();
+    let mut level_edges: Vec<Vec<usize>> = vec![Vec::new(); nc + 1];
+    for (i, &(t, h, _, _)) in redges.iter().enumerate() {
+        let l = ctx.lca(ctx.nodes[t].cluster, ctx.nodes[h].cluster);
+        level_edges[l.unwrap_or(nc)].push(i);
+    }
+    let mut local = vec![0i64; n];
+    // Process clusters deepest first, then the root.
+    let mut order: Vec<usize> = (0..nc).collect();
+    order.sort_by_key(|&c| std::cmp::Reverse(ctx.clusters[c].depth));
+    let levels: Vec<Option<usize>> = order.into_iter().map(Some).chain([None]).collect();
+    for lvl in levels {
+        let depth = lvl.map_or(0, |c| ctx.clusters[c].depth + 1);
+        let in_level = |v: usize| match lvl {
+            None => true,
+            Some(c) => paths[v].get(depth - 1) == Some(&c),
+        };
+        // Units: direct nodes and child clusters.
+        let mut unit_of_node: Vec<usize> = vec![usize::MAX; n];
+        let mut unit_of_cluster: std::collections::HashMap<usize, usize> = Default::default();
+        let mut members: Vec<usize> = Vec::new();
+        let mut nunits = 0;
+        for v in 0..n {
+            if !in_level(v) {
+                continue;
+            }
+            members.push(v);
+            unit_of_node[v] = match paths[v].get(depth) {
+                Some(&child) => *unit_of_cluster.entry(child).or_insert_with(|| {
+                    nunits += 1;
+                    nunits - 1
+                }),
+                None => {
+                    nunits += 1;
+                    nunits - 1
+                }
+            };
+        }
+        let mut level = Level {
+            n: nunits,
+            ..Default::default()
+        };
+        for &i in &level_edges[lvl.unwrap_or(nc)] {
+            let (t, h, minlen, weight) = redges[i];
+            let (ut, uh) = (unit_of_node[t], unit_of_node[h]);
+            if ut == uh || ut == usize::MAX || uh == usize::MAX {
+                continue;
+            }
+            level
+                .edges
+                .push((ut, uh, minlen + local[t] - local[h], weight));
+        }
+        for (s, sg) in g.subgraphs.iter().enumerate() {
+            if sg_cluster[s] != lvl || sg.nodes.is_empty() {
+                continue;
+            }
+            if let Some(k) = sg.attrs.get("rank").and_then(set_kind) {
+                let mut units: Vec<usize> = sg
+                    .nodes
+                    .iter()
+                    .map(|&v| unit_of_node[v])
+                    .filter(|&u| u != usize::MAX)
+                    .collect();
+                units.dedup();
+                if !units.is_empty() {
+                    level.sets.push((k, units));
+                }
+            }
+        }
+        let r = solve(&level, scale);
+        for v in members {
+            local[v] += r[unit_of_node[v]];
         }
     }
-    let mut r = solve(&level, scale);
-    balance(ctx, &redges, &mut r);
-    r.into_iter().map(|r| r as i32).collect()
+    let min = local.iter().copied().min().unwrap_or(0);
+    for r in &mut local {
+        *r -= min;
+    }
+    balance(ctx, &redges, &mut local);
+    local.into_iter().map(|r| r as i32).collect()
 }
 
 /// Rank balancing (section 2.4): a node with equal in- and out-edge weight can sit
 /// on any rank between its neighbors; move it to the least crowded one.
 fn balance(ctx: &Ctx, edges: &[(NodeId, NodeId, i64, i64)], rank: &mut [i64]) {
     let n = rank.len();
-    // Nodes in rank constraints keep their rank.
+    // Nodes in rank constraints or clusters keep their rank.
     let mut fixed = vec![false; n];
     for sg in &ctx.g.subgraphs {
         if sg.attrs.get("rank").and_then(set_kind).is_some() {
             for &v in &sg.nodes {
                 fixed[v] = true;
             }
+        }
+    }
+    for v in 0..n {
+        if ctx.nodes[v].cluster.is_some() {
+            fixed[v] = true;
         }
     }
     let mut inw = vec![0i64; n];

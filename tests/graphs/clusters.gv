@@ -1,0 +1,15 @@
+digraph clusters {
+  compound=true;
+  subgraph cluster_outer {
+    label="outer"; style=filled; fillcolor=lightgrey;
+    subgraph cluster_inner {
+      label="inner"; style="rounded,filled"; fillcolor=white; color=blue;
+      a -> b;
+    }
+    c -> a;
+    subgraph cluster_side { label="side"; labeljust=l; d; e; }
+  }
+  b -> f; e -> f; f -> g [label="to g"];
+  subgraph cluster_bottom { label="bottom"; labelloc=b; g; h }
+  c -> h;
+}
