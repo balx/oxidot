@@ -1,8 +1,10 @@
 # oxidot
 
+[![CI](https://github.com/balx/oxidot/actions/workflows/ci.yml/badge.svg)](https://github.com/balx/oxidot/actions/workflows/ci.yml)
+
 **Graphviz `dot` as one small, dependency-free Rust binary and crate.**
 Same DOT language, same layered layout algorithm, SVG that looks like dot's,
-5-75x faster, about 900 KB, and it builds to WebAssembly.
+in a fast binary of about 900 KB that also builds to WebAssembly.
 
 ```sh
 oxidot -Tsvg graph.gv -o graph.svg      # drop-in for the common dot invocation
@@ -36,36 +38,25 @@ formatting), so tools and CSS that post-process dot SVG keep working.
 
 ## Fast
 
-`hyperfine -N`, Apple M5 Pro, macOS 27, dot 15.1.1 from nixpkgs (`-Tsvg` for both).
-The synthetic graphs come from `scripts/gen_graph.py` (layered DAGs shaped
-like dependency graphs, with a few clusters).
+The timings against dot come from the
+[Benchmark workflow](https://github.com/balx/oxidot/actions/workflows/bench.yml)
+on a GitHub runner.
 
-| Graph | Nodes / edges | dot | oxidot | Speedup |
-|---|---:|---:|---:|---:|
-| small (`tests/graphs/basic.gv`) | 5 / 4 | 121.7 ms | 8.9 ms | 13.6x |
-| gallery `unix.gv` | 41 / 49 | 93.8 ms | 11.3 ms | 8.3x |
-| medium | 500 / 750 | 198.4 ms | 39.1 ms | 5.1x |
-| large | 5 000 / 7 500 | 7.60 s | 0.229 s | 33x |
-| x-large | 10 000 / 15 000 | 66 s | 0.87 s | 76x |
-
-Each row is one `hyperfine` run of both tools back to back on a laptop that
-was busy with other work, so absolute times are noisy; the ratios are the
-useful part.
-
-Where the gain is smallest: mid-sized graphs (a few hundred nodes) run dot's
-own algorithms end to end, network simplex for x coordinates and crossing
-minimization from four starting orders (run on parallel threads), so the gain
-there is about 5x. Above 2 500 layered nodes oxidot switches x coordinates
-to Brandes-Köpf (linear time) and uses a single crossing-minimization start
-with fewer passes, which is where dot's superlinear phases explode. Memory on
-the x-large graph: 78 MB vs dot's 128 MB. Tiny graphs take about 7-9 ms end to
-end here.
+Mid-sized graphs (a few hundred nodes) run dot's own algorithms end to end:
+network simplex for x coordinates and crossing minimization from four starting
+orders (run on parallel threads). Above 2 500 layered nodes oxidot switches x
+coordinates to Brandes-Köpf (linear time) and uses a single
+crossing-minimization start with fewer passes, which is where dot's
+superlinear phases explode.
 
 ## Layout quality: crossings and edges through nodes
 
 Measured on the final SVG of both tools, the same way for both
 (`scripts/check.sh`, which runs `scripts/crossings.py` and
-`scripts/overlaps.py`), over the 23 directed examples of the Graphviz gallery:
+`scripts/overlaps.py`), over the 23 directed examples of the Graphviz gallery.
+The counts do not depend on the machine; the
+[Benchmark workflow](https://github.com/balx/oxidot/actions/workflows/bench.yml)
+reproduces them with dot from the flake:
 
 | | dot | oxidot |
 |---|---:|---:|
@@ -110,8 +101,17 @@ it has 10 real crossing pairs to dot's 11).
 
 ## Install
 
+Prebuilt binaries for macOS, Linux and Windows are on the [releases page](https://github.com/balx/oxidot/releases/latest).
+
 ```sh
-cargo install --path .              # or: cargo build --release
+# macOS and Linux
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/balx/oxidot/releases/latest/download/oxidot-installer.sh | sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/balx/oxidot/releases/latest/download/oxidot-installer.ps1 | iex"
+
+# from source
+cargo install --git https://github.com/balx/oxidot
 ```
 
 The repo has a Nix flake with everything used for development, including the
@@ -148,7 +148,7 @@ build: render the SVG with any SVG tool (`rsvg-convert`, a browser, resvg).
 
 ```toml
 [dependencies]
-oxidot = { git = "https://github.com/<you>/oxidot" }
+oxidot = { git = "https://github.com/balx/oxidot" }
 ```
 
 ```rust
@@ -243,6 +243,7 @@ hyperfine, the reference Graphviz, `rsvg-convert` and ImageMagick.
 cargo test                                   # unit + end-to-end tests (std only)
 cargo clippy --all-targets -- -D warnings
 scripts/compare.sh /tmp/cmp tests/graphs/*.gv   # side-by-side PNGs vs dot, plus sheet.png
+scripts/bench.sh                             # gallery quality + hyperfine vs dot (downloads the gallery)
 scripts/check.sh /tmp/cmp ~/.cache/oxidot/gallery/*.gv   # crossings + edges through nodes, dot vs oxidot
 python3 scripts/crossings.py out.svg         # crossings of one dot or oxidot SVG
 python3 scripts/overlaps.py -v out.svg       # edges passing through nodes
