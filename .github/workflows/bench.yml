@@ -1,0 +1,32 @@
+# Compares oxidot with Graphviz dot on a GitHub runner: layout quality on the
+# Graphviz gallery, then speed with hyperfine (scripts/bench.sh). Shared runners
+# are noisy and dot needs minutes on the largest graph, so this runs on demand
+# and on releases rather than on every push. Results go to the run summary.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Benchmark (downloads the Graphviz gallery)
+        run: OUT=$PWD/bench-results nix develop -c scripts/bench.sh
+      - name: Summary
+        run: |
+          {
+            echo "## Runner"
+            echo
+            echo "\`$(nproc) cores, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)\`"
+            echo
+            cat bench-results/summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
