@@ -3,7 +3,7 @@
 //! Bezier fitted inside the corridor. Then everything is mapped to the final
 //! orientation, clipped at node boundaries and given arrowheads.
 
-use super::order::{LGraph, LKind};
+use super::order::{LGraph, LKind, port_offset, port_rect, split_port};
 use super::{
     Arrow, Ctx, EdgeLayout, Label, LabelLayout, Layout, NodeLayout, Point, RankDir, Splines,
     attr_bool, attr_f64, make_label, node_font,
@@ -192,7 +192,55 @@ fn fit(path: &[P], t0: P, t1: P, boxes: &[BoxR], out: &mut Vec<P>) {
 }
 
 /// Routes a polyline through boxes and fits a spline; returns Bezier control points.
-fn route(start: P, end: P, boxes: &[BoxR], splines: Splines) -> Vec<P> {
+fn route(
+    start: P,
+    end: P,
+    boxes: &[BoxR],
+    splines: Splines,
+    tangents: (Option<P>, Option<P>),
+) -> Vec<P> {
+    // A compass port leaves along its outward direction first: route from a
+    // point a little outside the node so the path does not cut through it.
+    let lead = |p: P, t: Option<P>, sign: f64| -> Option<P> {
+        let t = t?;
+        let q = add(p, mul(t, 10.0 * sign));
+        let b = boxes
+            .iter()
+            .find(|b| q.y >= b.y0 - 0.5 && q.y <= b.y1 + 0.5)?;
+        Some(P::new(q.x.clamp(b.x0, b.x1), q.y))
+    };
+    let (s2, e2) = (lead(start, tangents.0, 1.0), lead(end, tangents.1, -1.0));
+    if s2.is_some() || e2.is_some() {
+        let inner = route_inner(
+            s2.unwrap_or(start),
+            e2.unwrap_or(end),
+            boxes,
+            splines,
+            (tangents.0, tangents.1),
+        );
+        if splines == Splines::None || inner.len() < 4 {
+            return inner;
+        }
+        let mut out = vec![start];
+        if s2.is_some() {
+            out.extend(line_bezier(&[start, inner[0]]).into_iter().skip(1));
+        }
+        out.extend(inner.into_iter().skip(1));
+        if let Some(e2) = e2 {
+            out.extend(line_bezier(&[e2, end]).into_iter().skip(1));
+        }
+        return out;
+    }
+    route_inner(start, end, boxes, splines, tangents)
+}
+
+fn route_inner(
+    start: P,
+    end: P,
+    boxes: &[BoxR],
+    splines: Splines,
+    tangents: (Option<P>, Option<P>),
+) -> Vec<P> {
     let mut portals = Vec::new();
     for w in boxes.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -215,8 +263,10 @@ fn route(start: P, end: P, boxes: &[BoxR], splines: Splines) -> Vec<P> {
         Splines::Polyline => line_bezier(&path),
         _ => {
             let mut out = vec![path[0]];
-            let t0 = norm(sub(path[1], path[0]));
-            let t1 = norm(sub(path[path.len() - 1], path[path.len() - 2]));
+            let t0 = tangents.0.unwrap_or_else(|| norm(sub(path[1], path[0])));
+            let t1 = tangents
+                .1
+                .unwrap_or_else(|| norm(sub(path[path.len() - 1], path[path.len() - 2])));
             fit(&path, t0, t1, boxes, &mut out);
             out
         }
@@ -260,6 +310,7 @@ enum ClipKind {
     Ellipse(f64, f64),
     Poly(Vec<(f64, f64)>),
     Rect(f64, f64, f64, f64),
+    None,
 }
 
 impl Clip {
@@ -268,6 +319,7 @@ impl Clip {
             ClipKind::Ellipse(rx, ry) => (p.x / rx).powi(2) + (p.y / ry).powi(2) < 1.0,
             ClipKind::Poly(pts) => shapes::point_in_polygon(pts, (p.x, p.y)),
             ClipKind::Rect(x0, y0, x1, y1) => p.x > *x0 && p.x < *x1 && p.y > *y0 && p.y < *y1,
+            ClipKind::None => false,
         }
     }
 }
@@ -295,15 +347,55 @@ pub fn outline(info: &super::NodeInfo) -> Vec<(f64, f64)> {
     }
 }
 
-fn node_clip(ctx: &Ctx, n: NodeId) -> Clip {
+fn node_clip(ctx: &Ctx, n: NodeId, port: Option<&str>) -> (P, Clip) {
     let info = &ctx.nodes[n];
+    // A record/HTML port clips at the field box.
+    if let Some(p) = port {
+        let (name, compass) = split_port(p);
+        if let Some(name) = name {
+            let r = match &info.label {
+                Label::Record(f) => f.find_port(name).map(|f| (f.x, f.y, f.w, f.h)),
+                Label::Html(h) => h.find_port(name),
+                _ => None,
+            };
+            let (hw, hh) = (info.width / 2.0, info.height / 2.0);
+            let touches = |(x, y, w, h): (f64, f64, f64, f64)| {
+                x <= -hw + 1.0 || y <= -hh + 1.0 || x + w >= hw - 1.0 || y + h >= hh - 1.0
+            };
+            if let Some((x, y, w, h)) = r.filter(|&r| touches(r) || compass.is_some()) {
+                let c = P::new(x + w / 2.0, y + h / 2.0);
+                if compass.is_some() {
+                    return (
+                        c,
+                        Clip {
+                            kind: ClipKind::None,
+                        },
+                    );
+                }
+                return (
+                    c,
+                    Clip {
+                        kind: ClipKind::Rect(x - c.x, y - c.y, x + w - c.x, y + h - c.y),
+                    },
+                );
+            }
+        }
+        if compass.is_some_and(|c| c != "c" && c != "_") {
+            return (
+                P::new(0.0, 0.0),
+                Clip {
+                    kind: ClipKind::None,
+                },
+            );
+        }
+    }
     let (w, h) = (info.width, info.height);
     let kind = match info.shape.kind {
         Kind::Ellipse | Kind::Point => ClipKind::Ellipse(w / 2.0, h / 2.0),
         Kind::Polygon | Kind::Star => ClipKind::Poly(outline(info)),
         _ => ClipKind::Rect(-w / 2.0, -h / 2.0, w / 2.0, h / 2.0),
     };
-    Clip { kind }
+    (P::new(0.0, 0.0), Clip { kind })
 }
 
 /// Removes the part of the curve inside `clip` (centered at `c`) at the start.
@@ -471,6 +563,16 @@ impl Orient {
             RankDir::RL => P::new(-p.y, p.x),
         }
     }
+
+    /// Inverse of `map` for offsets.
+    fn unmap(&self, p: P) -> P {
+        match self.0 {
+            RankDir::TB => p,
+            RankDir::BT => P::new(p.x, -p.y),
+            RankDir::LR => P::new(p.y, p.x),
+            RankDir::RL => P::new(p.y, -p.x),
+        }
+    }
 }
 
 fn make_edge_label(ctx: &Ctx, e: EdgeId, key: &str, font_prefix: &str) -> Option<Label> {
@@ -501,7 +603,7 @@ fn make_edge_label(ctx: &Ctx, e: EdgeId, key: &str, font_prefix: &str) -> Option
         tail,
         head,
     };
-    Some(make_label(raw, font, &subst))
+    Some(make_label(raw, font, &subst, &mut Vec::new()))
 }
 
 fn label_at(label: Label, pos: P) -> LabelLayout {
@@ -568,17 +670,172 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     };
 
     for chain in &lg.chains {
+        let first = chain.edges[0];
+        let a = &g.edges[first].attrs;
         let (u, w) = (chain.nodes[0], chain.nodes[chain.nodes.len() - 1]);
+        let LKind::Real(un) = lg.nodes[u].kind else {
+            continue;
+        };
+        let LKind::Real(wn) = lg.nodes[w].kind else {
+            continue;
+        };
+        let (up_port, low_port) = if chain.reversed {
+            (a.get("headport"), a.get("tailport"))
+        } else {
+            (a.get("tailport"), a.get("headport"))
+        };
+        let po = |n: NodeId, p: Option<&str>| {
+            port_offset(&ctx, n, p)
+                .map(|(x, y)| orient.unmap(P::new(x, y)))
+                .unwrap_or_default()
+        };
+        let (uo, wo) = (po(un, up_port), po(wn, low_port));
         let (ud, wd) = (&lg.nodes[u], &lg.nodes[w]);
-        let start = P::new(ud.x, ud.y);
-        let end = P::new(wd.x, wd.y);
-        // The end boxes span the free space up to the rank neighbors, so edges can
-        // approach a node from any angle instead of through its corners.
+        let mut start = P::new(ud.x + uo.x, ud.y + uo.y);
+        let mut end = P::new(wd.x + wo.x, wd.y + wo.y);
+        // Edges at record/HTML field ports start on the node side facing the next
+        // rank and leave perpendicular to it, like dot.
+        // Ports deep inside a node (e.g. a nested HTML cell) start at the cell
+        // center instead and are clipped at the node boundary.
+        let lrect = |n: NodeId, p: Option<&str>| {
+            if split_port(p.unwrap_or("")).1.is_some() {
+                return None;
+            }
+            port_rect(&ctx, n, p).map(|(x, y, w, h)| {
+                let a = orient.unmap(P::new(x, y));
+                let b = orient.unmap(P::new(x + w, y + h));
+                (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
+            })
+        };
+        let mut tangents = (None, None);
+        // Compass ports leave/arrive along their outward direction.
+        let compass_dir = |p: Option<&str>| -> Option<P> {
+            let (dx, dy) = match split_port(p?).1? {
+                "n" => (0.0, -1.0),
+                "s" => (0.0, 1.0),
+                "e" => (1.0, 0.0),
+                "w" => (-1.0, 0.0),
+                "ne" => (1.0, -1.0),
+                "nw" => (-1.0, -1.0),
+                "se" => (1.0, 1.0),
+                "sw" => (-1.0, 1.0),
+                _ => return None,
+            };
+            Some(norm(orient.unmap(P::new(dx, dy))))
+        };
+        if let Some(d) = compass_dir(up_port) {
+            tangents.0 = Some(d);
+        }
+        if let Some(d) = compass_dir(low_port) {
+            tangents.1 = Some(mul(d, -1.0));
+        }
+        let mut up_field = false;
+        let mut low_field = false;
+        if let Some(r) = lrect(un, up_port)
+            && r.3 >= ud.ht_below - 1.0
+        {
+            start.y = ud.y + ud.ht_below;
+            tangents.0 = Some(P::new(0.0, 1.0));
+            up_field = true;
+        }
+        if let Some(r) = lrect(wn, low_port)
+            && r.2 <= -wd.ht_above + 1.0
+        {
+            end.y = wd.y - wd.ht_above;
+            tangents.1 = Some(P::new(0.0, 1.0));
+            low_field = true;
+        }
+        // Field ports leave through their field's column, in the rank direction.
+        let field_span = |n: NodeId, p: Option<&str>, center: &super::order::LNode| {
+            port_rect(&ctx, n, p).map(|(x, y, w, h)| {
+                let a = orient.unmap(P::new(x, y));
+                let b = orient.unmap(P::new(x + w, y + h));
+                (center.x + a.x.min(b.x), center.x + a.x.max(b.x))
+            })
+        };
+        // Otherwise the end boxes span the free space up to the rank neighbors, so
+        // edges can approach a node from any angle instead of through its corners.
+        let (ux0, ux1) = field_span(un, up_port, ud)
+            .filter(|_| up_field)
+            .unwrap_or((bound(u, true), bound(u, false)));
+        let (wx0, wx1) = field_span(wn, low_port, wd)
+            .filter(|_| low_field)
+            .unwrap_or((bound(w, true), bound(w, false)));
+        // Interior ports near a left/right side leave the node sideways, toward the
+        // other end of the edge.
+        let side_exit = |n: NodeId, p: Option<&str>, v: usize, toward: f64| -> Option<(f64, f64)> {
+            let r = lrect(n, p)?;
+            let hw = ctx.layout_size(n).0 / 2.0;
+            let x = lg.nodes[v].x;
+            match &ctx.nodes[n].label {
+                Label::Html(_) => {}
+                // A record field reaches the node side it touches (dot enters a
+                // field from above/below when it is not on the facing side).
+                Label::Record(_) => {
+                    let (l, rt) = (r.0 <= -hw + 1.0, r.1 >= hw - 1.0);
+                    let dir = match (l, rt) {
+                        (true, false) => -1.0,
+                        (false, true) => 1.0,
+                        (true, true) if toward < x => -1.0,
+                        (true, true) => 1.0,
+                        _ => return None,
+                    };
+                    return Some((dir, (r.2 + r.3) / 2.0));
+                }
+                _ => return None,
+            }
+            let dir = if toward < x - 1.0 {
+                -1.0
+            } else if toward > x + 1.0 {
+                1.0
+            } else if -r.0 < r.1 {
+                -1.0
+            } else {
+                1.0
+            };
+            Some((dir, (r.2 + r.3) / 2.0))
+        };
+        let mut ubox = (
+            ux0.min(start.x - 1.0),
+            ux1.max(start.x + 1.0),
+            start.y.min(ud.y),
+        );
+        if !up_field && let Some((dir, cy)) = side_exit(un, up_port, u, lg.nodes[chain.nodes[1]].x)
+        {
+            let hw = ctx.layout_size(un).0 / 2.0;
+            start = P::new(ud.x + dir * hw, ud.y + cy);
+            tangents.0 = Some(P::new(dir, 0.0));
+            let far = bound(u, dir < 0.0);
+            ubox = if dir < 0.0 {
+                (far, start.x, start.y)
+            } else {
+                (start.x, far, start.y)
+            };
+        }
+        let mut wbox = (wx0.min(end.x - 1.0), wx1.max(end.x + 1.0), end.y.max(wd.y));
+        if !low_field
+            && let Some((dir, cy)) = side_exit(
+                wn,
+                low_port,
+                w,
+                lg.nodes[chain.nodes[chain.nodes.len() - 2]].x,
+            )
+        {
+            let hw = ctx.layout_size(wn).0 / 2.0;
+            end = P::new(wd.x + dir * hw, wd.y + cy);
+            tangents.1 = Some(P::new(-dir, 0.0));
+            let far = bound(w, dir < 0.0);
+            wbox = if dir < 0.0 {
+                (far, end.x, end.y)
+            } else {
+                (end.x, far, end.y)
+            };
+        }
         let mut bx: Vec<BoxR> = Vec::new();
         bx.push(BoxR {
-            x0: bound(u, true).min(start.x - 1.0),
-            x1: bound(u, false).max(start.x + 1.0),
-            y0: start.y,
+            x0: ubox.0,
+            x1: ubox.1,
+            y0: ubox.2,
             y1: ud.y + below[ud.rank],
         });
         for k in 1..chain.nodes.len() {
@@ -610,15 +867,15 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             }
         }
         bx.push(BoxR {
-            x0: bound(w, true).min(end.x - 1.0),
-            x1: bound(w, false).max(end.x + 1.0),
+            x0: wbox.0,
+            x1: wbox.1,
             y0: wd.y - above[wd.rank],
-            y1: end.y,
+            y1: wbox.2,
         });
         let base = if ctx.s.splines == Splines::None {
             Vec::new()
         } else {
-            route(start, end, &bx, ctx.s.splines)
+            route(start, end, &bx, ctx.s.splines, tangents)
         };
         let k = chain.edges.len();
         for (i, &e) in chain.edges.iter().enumerate() {
@@ -672,12 +929,19 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         for (i, &e) in f.edges.iter().enumerate() {
             let ed = &g.edges[e];
             let (s, d) = (&lg.nodes[ed.tail], &lg.nodes[ed.head]);
-            let a = P::new(s.x, s.y);
-            let b = P::new(d.x, d.y);
+            let po = |n: NodeId, p: Option<&str>| {
+                port_offset(&ctx, n, p)
+                    .map(|(x, y)| orient.unmap(P::new(x, y)))
+                    .unwrap_or_default()
+            };
+            let so = po(ed.tail, ed.attrs.get("tailport"));
+            let dof = po(ed.head, ed.attrs.get("headport"));
+            let a = P::new(s.x + so.x, s.y + so.y);
+            let b = P::new(d.x + dof.x, d.y + dof.y);
             let label = make_edge_label(&ctx, e, "label", "");
             let mut pts;
             let lab_pos;
-            if adjacent && i == 0 {
+            if adjacent && i == 0 && so.y == 0.0 && dof.y == 0.0 {
                 pts = line_bezier(&[a, b]);
                 lab_pos = P::new((a.x + b.x) / 2.0, a.y - above[rank] - 2.0);
             } else {
@@ -756,13 +1020,13 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         }
         let ed = &g.edges[e];
         let st = edge_style(&ctx, &ed.attrs);
-        let tclip = node_clip(&ctx, ed.tail);
-        let hclip = node_clip(&ctx, ed.head);
+        let (tc, tclip) = node_clip(&ctx, ed.tail, ed.attrs.get("tailport"));
+        let (hc, hclip) = node_clip(&ctx, ed.head, ed.attrs.get("headport"));
         if st.tail_clip {
-            clip_start(&mut el.points, real_pos[ed.tail], &tclip);
+            clip_start(&mut el.points, add(real_pos[ed.tail], tc), &tclip);
         }
         if st.head_clip {
-            clip_end(&mut el.points, real_pos[ed.head], &hclip);
+            clip_end(&mut el.points, add(real_pos[ed.head], hc), &hclip);
         }
         drop_degenerate(&mut el.points);
         if el.points.len() < 4 {
@@ -843,7 +1107,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 graph: &g.name,
                 ..Default::default()
             };
-            let l = make_label(raw, node_font(a), &subst);
+            let l = make_label(raw, node_font(a), &subst, &mut Vec::new());
             let (w, h) = l.size();
             let p = real_pos[n];
             label_at(
@@ -962,7 +1226,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             graph: &g.name,
             ..Default::default()
         };
-        make_label(raw, node_font(ga), &subst)
+        make_label(raw, node_font(ga), &subst, &mut ctx.warnings)
     });
     let mut label_layout = None;
     if let Some(l) = glabel.take() {

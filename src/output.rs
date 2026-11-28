@@ -17,12 +17,15 @@ fn q(s: &str) -> String {
 }
 
 fn label_text(l: &Label) -> String {
-    let Label::Text(t) = l;
-    t.lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\\n")
+    match l {
+        Label::Text(t) => t
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\\n"),
+        _ => String::new(),
+    }
 }
 
 /// Graphviz `plain` format: inches, y up.

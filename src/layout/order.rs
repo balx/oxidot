@@ -32,6 +32,9 @@ pub struct LEdge {
     pub weight: f64,
     /// Number of original edges this layered edge stands for.
     pub count: usize,
+    /// Port offsets along the order axis at each end (real nodes only).
+    pub tail_port: f64,
+    pub head_port: f64,
 }
 
 /// A routed edge path through the layers: original edges sharing it are parallel
@@ -65,6 +68,75 @@ pub struct LGraph {
     pub loops: Vec<(NodeId, Vec<EdgeId>)>,
     /// Same-rank ordering constraints: (left, right) layered nodes.
     pub constraints: Vec<(usize, usize)>,
+}
+
+/// Parses a port like "p1:n" into a port name and compass direction.
+pub fn split_port(p: &str) -> (Option<&str>, Option<&str>) {
+    const COMPASS: [&str; 10] = ["n", "ne", "e", "se", "s", "sw", "w", "nw", "c", "_"];
+    match p.rsplit_once(':') {
+        Some((name, c)) if COMPASS.contains(&c) => (Some(name), Some(c)),
+        _ if COMPASS.contains(&p) => (None, Some(p)),
+        _ => (Some(p), None),
+    }
+}
+
+/// The record field / HTML cell a named port refers to: (x, y, w, h) relative to
+/// the node center in final orientation.
+pub fn port_rect(ctx: &Ctx, n: NodeId, port: Option<&str>) -> Option<(f64, f64, f64, f64)> {
+    let (name, _) = split_port(port?);
+    match &ctx.nodes[n].label {
+        super::Label::Record(f) => f.find_port(name?).map(|f| (f.x, f.y, f.w, f.h)),
+        super::Label::Html(h) => h.find_port(name?),
+        _ => None,
+    }
+}
+
+/// Offset of a port from the node center in final (unrotated) orientation.
+pub fn port_offset(ctx: &Ctx, n: NodeId, port: Option<&str>) -> Option<(f64, f64)> {
+    let port = port?;
+    let info = &ctx.nodes[n];
+    let (name, compass) = split_port(port);
+    let (mut cx, mut cy, mut hw, mut hh) = (0.0, 0.0, info.width / 2.0, info.height / 2.0);
+    if let Some(name) = name {
+        let r = match &info.label {
+            super::Label::Record(f) => f.find_port(name).map(|f| (f.x, f.y, f.w, f.h)),
+            super::Label::Html(h) => h.find_port(name),
+            _ => None,
+        };
+        match r {
+            Some((x, y, w, h)) => {
+                cx = x + w / 2.0;
+                cy = y + h / 2.0;
+                hw = w / 2.0;
+                hh = h / 2.0;
+            }
+            None if compass.is_none() => return None,
+            None => {}
+        }
+    }
+    let (dx, dy) = match compass {
+        Some("n") => (0.0, -hh),
+        Some("ne") => (hw, -hh),
+        Some("e") => (hw, 0.0),
+        Some("se") => (hw, hh),
+        Some("s") => (0.0, hh),
+        Some("sw") => (-hw, hh),
+        Some("w") => (-hw, 0.0),
+        Some("nw") => (-hw, -hh),
+        _ => (0.0, 0.0),
+    };
+    Some((cx + dx, cy + dy))
+}
+
+/// Port offset along the order axis in layout orientation.
+fn order_offset(ctx: &Ctx, n: NodeId, port: Option<&str>) -> f64 {
+    match port_offset(ctx, n, port) {
+        Some((x, y)) => match ctx.s.rankdir {
+            super::RankDir::TB | super::RankDir::BT => x,
+            super::RankDir::LR | super::RankDir::RL => y,
+        },
+        None => 0.0,
+    }
 }
 
 impl LGraph {
@@ -160,7 +232,10 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         }
         let reversed = ranks[t] > ranks[h];
         let (up, low) = if reversed { (h, t) } else { (t, h) };
-        let mergeable = label.is_none();
+        let tp = e.attrs.get("tailport");
+        let hp = e.attrs.get("headport");
+        let (up_port, low_port) = if reversed { (hp, tp) } else { (tp, hp) };
+        let mergeable = label.is_none() && tp.is_none() && hp.is_none();
         if mergeable && let Some(&c) = merge.get(&(up, low)) {
             lg.chains[c].edges.push(ei);
             for k in 0..lg.chains[c].nodes.len() - 1 {
@@ -182,7 +257,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             let (lw, rw, ht) = if is_label {
                 let font = super::node_font(&e.attrs);
                 let raw = label.unwrap_or("");
-                let l = super::make_label(raw, font, &Default::default());
+                let l = super::make_label(raw, font, &Default::default(), &mut Vec::new());
                 let (w, h) = l.size();
                 let (across, along) = if horizontal { (h, w) } else { (w, h) };
                 if ctx.side() > 0.0 {
@@ -214,12 +289,16 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             nodes.push(v);
         }
         nodes.push(low);
+        let up_off = order_offset(ctx, up, up_port);
+        let low_off = order_offset(ctx, low, low_port);
         for k in 0..nodes.len() - 1 {
             lg.add_edge(LEdge {
                 tail: nodes[k],
                 head: nodes[k + 1],
                 weight,
                 count: 1,
+                tail_port: if k == 0 { up_off } else { 0.0 },
+                head_port: if k + 2 == nodes.len() { low_off } else { 0.0 },
             });
         }
         if mergeable {
@@ -241,7 +320,12 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
                 .get("label")
                 .filter(|l| !l.is_empty())
                 .map(|raw| {
-                    let l = super::make_label(raw, super::node_font(a), &Default::default());
+                    let l = super::make_label(
+                        raw,
+                        super::node_font(a),
+                        &Default::default(),
+                        &mut Vec::new(),
+                    );
                     let (w, h) = l.size();
                     if horizontal { h } else { w }
                 })
@@ -296,12 +380,25 @@ fn add_constraint(lg: &mut LGraph, a: usize, b: usize) {
 }
 
 /// Weighted crossings between rank r and r+1 (Barth-Mutzel accumulator tree).
+/// Position of an edge end within its rank, refined by the port offset so that
+/// edges leaving different record fields of one node are ordered too.
+fn end_key(lg: &LGraph, v: usize, port: f64) -> usize {
+    let nd = &lg.nodes[v];
+    let width = (nd.lw + nd.rw).max(1.0);
+    let slot = ((port / width).clamp(-0.45, 0.45) * 64.0 + 32.0) as usize;
+    lg.pos(v) * 64 + slot
+}
+
 fn crossings_between(lg: &LGraph, r: usize) -> usize {
     let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
     for &v in &lg.ranks[r] {
         for &e in &lg.out[v] {
             let ed = &lg.edges[e];
-            pairs.push((lg.pos(v), lg.pos(ed.head), ed.count));
+            pairs.push((
+                end_key(lg, v, ed.tail_port),
+                end_key(lg, ed.head, ed.head_port),
+                ed.count,
+            ));
         }
     }
     if pairs.len() < 2 {
@@ -496,9 +593,9 @@ fn neighbor_keys(lg: &LGraph, x: usize, down: bool, buf: &mut Vec<(usize, usize)
     buf.extend(list.iter().map(|&e| {
         let ed = &lg.edges[e];
         let k = if down {
-            lg.pos(ed.head)
+            end_key(lg, ed.head, ed.head_port)
         } else {
-            lg.pos(ed.tail)
+            end_key(lg, ed.tail, ed.tail_port)
         };
         (k, ed.count)
     }));
@@ -675,8 +772,15 @@ fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
                     .iter()
                     .map(|&e| {
                         let ed = &lg.edges[e];
-                        let u = if down { ed.tail } else { ed.head };
-                        lg.pos(u) as f64
+                        let (u, port) = if down {
+                            (ed.tail, ed.tail_port)
+                        } else {
+                            (ed.head, ed.head_port)
+                        };
+                        // Ports shift the position within the neighbor's slot.
+                        let nd = &lg.nodes[u];
+                        let width = (nd.lw + nd.rw).max(1.0);
+                        lg.pos(u) as f64 + (port / width).clamp(-0.45, 0.45)
                     })
                     .collect();
                 keys[v] = median(p);

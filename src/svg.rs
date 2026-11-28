@@ -2,8 +2,10 @@
 
 use crate::color::{self, SvgColor};
 use crate::graph::{Attrs, Graph};
+use crate::html::HtmlLabel;
 use crate::label::{Just, TextLabel};
 use crate::layout::{Arrow, Label, LabelLayout, Layout, Point, attr_f64};
+use crate::record::Field;
 use crate::shapes::{self, Deco, Kind};
 use std::fmt::Write;
 
@@ -247,8 +249,11 @@ impl W<'_> {
     }
 
     fn label(&mut self, l: &LabelLayout, color: Option<&str>) {
-        let Label::Text(t) = &l.label;
-        self.text_label(t, l.pos, l.width, color);
+        match &l.label {
+            Label::Text(t) => self.text_label(t, l.pos, l.width, color),
+            Label::Html(h) => self.html(h, l.pos, color),
+            Label::Record(_) => {}
+        }
     }
 
     fn polygon(&mut self, pts: &[Point], fill: &str, stroke: &str, extra: &str) {
@@ -279,6 +284,61 @@ impl W<'_> {
             d.push_str(&self.pt(*p));
         }
         writeln!(self.out, "<path{fill}{stroke}{extra} d=\"{d}\"/>").ok();
+    }
+
+    fn html(&mut self, h: &HtmlLabel, center: Point, color: Option<&str>) {
+        crate::html::render(h, center, color, &mut |item| match item {
+            crate::html::Draw::Rect {
+                x,
+                y,
+                w,
+                h,
+                fill,
+                stroke,
+                penwidth,
+                rounded,
+            } => {
+                let fill_s = match fill {
+                    Some(f) => self.paint("fill", &f),
+                    None => " fill=\"none\"".into(),
+                };
+                let stroke_s = match &stroke {
+                    Some(s) => self.paint("stroke", s),
+                    None => " stroke=\"none\"".into(),
+                };
+                let extra = if stroke.is_some() && (penwidth - 1.0).abs() > 1e-9 {
+                    format!(" stroke-width=\"{}\"", num(penwidth))
+                } else {
+                    String::new()
+                };
+                let pts = [
+                    Point::new(x, y + h),
+                    Point::new(x, y),
+                    Point::new(x + w, y),
+                    Point::new(x + w, y + h),
+                ];
+                if rounded {
+                    let p = rounded_path(x, y, w, h, 12.0);
+                    self.path(&p, &fill_s, &stroke_s, &extra);
+                } else {
+                    self.polygon(&pts, &fill_s, &stroke_s, &extra);
+                }
+            }
+            crate::html::Draw::Text {
+                text,
+                anchor,
+                pos,
+                font,
+                color,
+                deco,
+            } => {
+                self.text(&text, anchor, pos, &font, color.as_deref(), deco);
+            }
+            crate::html::Draw::Line { a, b, color } => {
+                let stroke = self.paint("stroke", &color);
+                self.polyline(&[a, b], &stroke, "");
+            }
+        });
     }
 }
 
@@ -804,6 +864,40 @@ fn node_shape(w: &mut W, g: &Graph, lay: &Layout, n: usize, id: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_fields(
+    w: &mut W,
+    f: &Field,
+    center: Point,
+    color: Option<&str>,
+    stroke: &str,
+    extra: &str,
+    first: bool,
+    parent_horizontal: bool,
+) {
+    let (x, y) = (center.x + f.x, center.y + f.y);
+    if !first {
+        // Separator on the leading edge.
+        let line = if parent_horizontal {
+            [Point::new(x, y), Point::new(x, y + f.h)]
+        } else {
+            [Point::new(x, y), Point::new(x + f.w, y)]
+        };
+        w.polyline(&line, stroke, extra);
+    }
+    if let Some(l) = &f.label {
+        let c = Point::new(x + f.w / 2.0, y + f.h / 2.0);
+        w.text_label(l, c, f.w - 16.0, color);
+    }
+    if let Some(h) = &f.html {
+        let c = Point::new(x + f.w / 2.0, y + f.h / 2.0);
+        w.html(h, c, color);
+    }
+    for (i, c) in f.children.iter().enumerate() {
+        record_fields(w, c, center, color, stroke, extra, i == 0, f.horizontal);
+    }
+}
+
 fn link_open(w: &mut W, a: &Attrs, id: &str, title: &str) -> bool {
     let href = a.get("URL").or(a.get("href"));
     let tooltip = a.get("tooltip");
@@ -929,10 +1023,36 @@ pub fn render(g: &Graph, lay: &Layout, warnings: &mut Vec<String>) -> String {
             node_shape(&mut w, g, lay, n, &id);
             let nl = &lay.nodes[n];
             let fontcolor = a.get("fontcolor");
-            let Label::Text(t) = &nl.label;
-            if nl.shape.kind != Kind::Point {
-                let inner = nl.width - 16.0;
-                w.text_label(t, nl.pos, inner.max(t.width), fontcolor);
+            match &nl.label {
+                Label::Text(_) if nl.shape.kind == Kind::Point => {}
+                Label::Text(t) => {
+                    let inner = nl.width - 16.0;
+                    w.text_label(t, nl.pos, inner.max(t.width), fontcolor);
+                }
+                Label::Record(f) => {
+                    let st2 = parse_style(a.get("style"));
+                    let penwidth = attr_f64(a.get("penwidth")).unwrap_or(1.0);
+                    let extra = w.stroke_attrs(&st2, penwidth);
+                    let pc = a
+                        .get("pencolor")
+                        .or(a.get("color"))
+                        .unwrap_or("black")
+                        .to_string();
+                    let stroke = w.paint("stroke", &pc);
+                    for (i, c) in f.children.iter().enumerate() {
+                        record_fields(
+                            &mut w,
+                            c,
+                            nl.pos,
+                            fontcolor,
+                            &stroke,
+                            &extra,
+                            i == 0,
+                            f.horizontal,
+                        );
+                    }
+                }
+                Label::Html(h) => w.html(h, nl.pos, fontcolor),
             }
             if let Some(x) = &nl.xlabel {
                 w.label(x, fontcolor);

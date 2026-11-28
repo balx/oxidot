@@ -1,0 +1,6 @@
+digraph { node[shape=plaintext];
+a [label=<<table border="0" cellborder="1" cellspacing="0" cellpadding="4"><tr><td>A</td><td bgcolor="yellow">Bb</td></tr><tr><td colspan="2">wide cell</td></tr></table>>];
+b [label=<<table><tr><td port="p">x</td></tr></table>>];
+c [shape=box label=<plain <b>bold</b><br align="left"/>next <i>it</i> <font color="red" point-size="20">big</font>>];
+a -> b:p;
+}

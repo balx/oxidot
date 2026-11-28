@@ -8,7 +8,9 @@ mod rank;
 mod splines;
 
 use crate::graph::{Graph, NodeId, html_value};
+use crate::html::{self, HtmlLabel};
 use crate::label::{Subst, TextLabel};
+use crate::record::Field;
 use crate::shapes::{Kind, Shape};
 use crate::text::Font;
 
@@ -29,6 +31,8 @@ impl Point {
 #[derive(Clone, Debug)]
 pub enum Label {
     Text(TextLabel),
+    Record(Field),
+    Html(HtmlLabel),
 }
 
 impl Label {
@@ -36,6 +40,8 @@ impl Label {
     pub fn size(&self) -> (f64, f64) {
         match self {
             Label::Text(t) => (t.width, t.height),
+            Label::Record(f) => (f.w, f.h),
+            Label::Html(h) => (h.width, h.height),
         }
     }
 }
@@ -191,14 +197,26 @@ pub(crate) fn node_font(attrs: &crate::graph::Attrs) -> Font {
     )
 }
 
-/// Builds a label from an attribute value. HTML-like values (`<...>`) are shown
-/// as their markup text for now.
-pub(crate) fn make_label(raw: &str, font: Font, subst: &Subst) -> Label {
-    let raw = html_value(raw).unwrap_or(raw);
+/// Builds a label from an attribute value (plain text or HTML-like).
+pub(crate) fn make_label(
+    raw: &str,
+    font: Font,
+    subst: &Subst,
+    warnings: &mut Vec<String>,
+) -> Label {
+    if let Some(markup) = html_value(raw) {
+        match html::parse(markup, &font) {
+            Ok(h) => return Label::Html(h),
+            Err(e) => {
+                warnings.push(format!("Warning: syntax error in HTML label: {e}"));
+                return Label::Text(TextLabel::new(markup, font, subst));
+            }
+        }
+    }
     Label::Text(TextLabel::new(raw, font, subst))
 }
 
-fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
+fn prepare_nodes(g: &Graph, s: &Settings, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
     let mut out = Vec::with_capacity(g.nodes.len());
     for node in &g.nodes {
         let a = &node.attrs;
@@ -231,7 +249,24 @@ fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
             ..Default::default()
         };
         let raw = a.get("label").unwrap_or("\\N");
-        let label = make_label(raw, font, &subst);
+        let mut label = if shape.kind == Kind::Record {
+            let (src, is_html) = match html_value(raw) {
+                Some(m) => (m, true),
+                None => (raw, false),
+            };
+            match Field::parse_with(src, !s.rankdir.horizontal(), &font, &subst, is_html) {
+                Ok(f) => Label::Record(f),
+                Err(e) => {
+                    warnings.push(format!(
+                        "Warning: bad record label for node {}: {e}",
+                        node.name
+                    ));
+                    Label::Text(TextLabel::new(raw, font.clone(), &subst))
+                }
+            }
+        } else {
+            make_label(raw, font.clone(), &subst, warnings)
+        };
         // Margins around the label (inches -> points, both sides).
         let (mx, my) = match a.get("margin") {
             Some(m) => {
@@ -245,8 +280,27 @@ fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
             None if shape.no_margin => (0.0, 0.0),
             None => (8.0, 4.0),
         };
-        let (lw, lh) = label.size();
-        let (lw, lh) = (lw + 2.0 * mx, lh + 2.0 * my);
+        let (lw, lh) = match &mut label {
+            Label::Record(f) => {
+                f.size((mx, my));
+                (f.w, f.h)
+            }
+            Label::Html(h) => (h.width + 2.0 * mx.min(8.0) * 0.0, h.height),
+            l => {
+                let (w, h) = l.size();
+                (w + 2.0 * mx, h + 2.0 * my)
+            }
+        };
+        let (lw, lh) = if let Label::Html(_) = label {
+            // HTML labels already include their own padding; nodes add the margin.
+            if shape.no_margin {
+                (lw, lh)
+            } else {
+                (lw + 2.0 * mx, lh + 2.0 * my)
+            }
+        } else {
+            (lw, lh)
+        };
         let fixed = matches!(a.get("fixedsize"), Some(v) if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("shape"));
         let wattr = attr_f64(a.get("width")).map(|w| w * 72.0);
         let hattr = attr_f64(a.get("height")).map(|h| h * 72.0);
@@ -303,6 +357,9 @@ fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
         } else {
             h
         };
+        if let Label::Record(f) = &mut label {
+            f.place(-w / 2.0, -h / 2.0, w, h);
+        }
         out.push(NodeInfo {
             shape,
             label,
@@ -354,7 +411,7 @@ fn settings(g: &Graph) -> Settings {
 pub fn layout(g: &Graph) -> Layout {
     let mut warnings = Vec::new();
     let s = settings(g);
-    let nodes = prepare_nodes(g, &mut warnings);
+    let nodes = prepare_nodes(g, &s, &mut warnings);
     let has_edge_labels = g
         .edges
         .iter()

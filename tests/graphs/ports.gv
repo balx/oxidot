@@ -1,0 +1,11 @@
+digraph ports {
+  rankdir=LR;
+  node [shape=record];
+  s [label="<a> a|<b> b|{<c> c|<d> d}"];
+  t [shape=Mrecord label="{<x> x|<y> y}|z"];
+  u [shape=box];
+  s:a -> t:x [headlabel="h" taillabel="t"];
+  s:d -> t:y;
+  s:b:e -> u:w;
+  u:s -> t:z;
+}

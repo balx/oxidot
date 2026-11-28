@@ -49,16 +49,21 @@ fn xcoords(ctx: &Ctx, lg: &mut LGraph) {
         if w == 0 {
             continue;
         }
+        let c = e.tail_port.max(e.head_port);
         let aux = n;
         n += 1;
-        for end in [u, v] {
-            edges.push(ns::Edge {
-                tail: aux,
-                head: end,
-                minlen: 0,
-                weight: w,
-            });
-        }
+        edges.push(ns::Edge {
+            tail: aux,
+            head: u,
+            minlen: (c - e.tail_port).round() as i64,
+            weight: w,
+        });
+        edges.push(ns::Edge {
+            tail: aux,
+            head: v,
+            minlen: (c - e.head_port).round() as i64,
+            weight: w,
+        });
     }
     // Flat edges pull their endpoints together.
     for f in &lg.flats {
@@ -165,7 +170,7 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
                 if !matches!(lg.nodes[v].kind, LKind::Virtual | LKind::Label) && !one_sided {
                     continue;
                 }
-                // Targets: neighbor x, weighted.
+                // Targets: neighbor x adjusted by ports, weighted.
                 let mut targets: Vec<(f64, f64)> = Vec::new();
                 for &e in lg.out[v].iter().chain(lg.inn[v].iter()) {
                     let ed = &lg.edges[e];
@@ -179,9 +184,9 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
                         continue;
                     }
                     let t = if ed.tail == v {
-                        lg.nodes[ed.head].x
+                        lg.nodes[ed.head].x + ed.head_port - ed.tail_port
                     } else {
-                        lg.nodes[ed.tail].x
+                        lg.nodes[ed.tail].x + ed.tail_port - ed.head_port
                     };
                     targets.push((t, w));
                 }
@@ -215,7 +220,10 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
                 if lg.inn[v].len() == 1 && lg.out[v].len() == 1 {
                     let a = &lg.nodes[lg.edges[lg.inn[v][0]].tail];
                     let b = &lg.nodes[lg.edges[lg.out[v][0]].head];
-                    let (ax, bx) = (a.x, b.x);
+                    let (ax, bx) = (
+                        a.x + lg.edges[lg.inn[v][0]].tail_port,
+                        b.x + lg.edges[lg.out[v][0]].head_port,
+                    );
                     if b.y > a.y {
                         let t = (lg.nodes[v].y - a.y) / (b.y - a.y);
                         ideal = (ax + (bx - ax) * t).clamp(lo, hi);
