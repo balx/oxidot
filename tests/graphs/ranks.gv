@@ -1,0 +1,13 @@
+digraph ranks {
+  rankdir=BT;
+  { rank=min; top1; top2 }
+  { rank=same; m1; m2; m3 }
+  { rank=max; bottom }
+  top1 -> m1 -> bottom;
+  top2 -> m2 -> bottom;
+  m3 -> bottom;
+  top1 -> top2 [constraint=false];
+  m1 -> m3 [minlen=2 label="minlen 2"];
+  x -> x [label="self"];
+  m2 -> bottom [color=gray];
+}

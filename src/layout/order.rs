@@ -41,6 +41,13 @@ pub struct Chain {
     pub reversed: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct Flat {
+    pub tail: NodeId,
+    pub head: NodeId,
+    pub edges: Vec<EdgeId>,
+}
+
 #[derive(Clone)]
 pub struct LGraph {
     pub nodes: Vec<LNode>,
@@ -49,6 +56,7 @@ pub struct LGraph {
     pub inn: Vec<Vec<usize>>,
     pub ranks: Vec<Vec<usize>>,
     pub chains: Vec<Chain>,
+    pub flats: Vec<Flat>,
     pub loops: Vec<(NodeId, Vec<EdgeId>)>,
 }
 
@@ -80,6 +88,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         inn: Vec::new(),
         ranks: vec![Vec::new(); max_rank + 1],
         chains: Vec::new(),
+        flats: Vec::new(),
         loops: Vec::new(),
     };
     for (n, &r) in ranks.iter().enumerate() {
@@ -99,6 +108,8 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
     let mut merge: std::collections::HashMap<(usize, usize), usize> =
         std::collections::HashMap::new();
     let mut loop_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut flat_index: std::collections::HashMap<(usize, usize), usize> =
+        std::collections::HashMap::new();
     for (ei, e) in g.edges.iter().enumerate() {
         let (t, h) = (e.tail, e.head);
         if t == h {
@@ -107,6 +118,21 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
                 None => {
                     loop_index.insert(t, lg.loops.len());
                     lg.loops.push((t, vec![ei]));
+                }
+            }
+            continue;
+        }
+        if ranks[t] == ranks[h] {
+            let key = (t.min(h), t.max(h));
+            match flat_index.get(&key) {
+                Some(&i) => lg.flats[i].edges.push(ei),
+                None => {
+                    flat_index.insert(key, lg.flats.len());
+                    lg.flats.push(Flat {
+                        tail: t,
+                        head: h,
+                        edges: vec![ei],
+                    });
                 }
             }
             continue;
@@ -176,6 +202,11 @@ pub fn init_order(lg: &mut LGraph) {
     }
     let n = lg.nodes.len();
     let mut seen = vec![false; n];
+    let mut flat_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for f in &lg.flats {
+        flat_adj[f.tail].push(f.head);
+        flat_adj[f.head].push(f.tail);
+    }
     // Start from nodes without in-edges first so top-down structure is followed.
     let source = |v: usize| lg.inn[v].is_empty();
     let mut roots: Vec<usize> = (0..n).filter(|&v| source(v)).collect();
@@ -190,7 +221,9 @@ pub fn init_order(lg: &mut LGraph) {
             let r = lg.nodes[v].rank;
             lg.ranks[r].push(v);
             let mut next: Vec<usize> = Vec::new();
-            // Out-edges in input order, then in-edges.
+            // Flat neighbors first so they end up adjacent in their rank, then
+            // out-edges in input order, then in-edges.
+            next.extend(flat_adj[v].iter().copied());
             next.extend(lg.out[v].iter().map(|&e| lg.edges[e].head));
             next.extend(lg.inn[v].iter().map(|&e| lg.edges[e].tail));
             next.retain(|&u| !seen[u]);

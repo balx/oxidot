@@ -1,28 +1,102 @@
-//! Rank assignment, simplified: break cycles by reversing the back edges of a
-//! depth-first search, then place every node one rank below its lowest
-//! predecessor (the longest path from a source).
+//! Rank assignment: rank constraints, cycle breaking, and network simplex.
 
-use super::Ctx;
+use super::ns;
+use super::{Ctx, attr_bool, attr_f64};
+use crate::graph::NodeId;
 
-/// Returns the rank of every real node (0-based).
-pub fn rank(ctx: &Ctx) -> Vec<i32> {
-    let g = ctx.g;
-    let n = g.nodes.len();
-    let edges: Vec<(usize, usize)> = g
-        .edges
-        .iter()
-        .filter(|e| e.tail != e.head)
-        .map(|e| (e.tail, e.head))
-        .collect();
+struct Uf(Vec<usize>);
+
+impl Uf {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            self.0[x] = self.0[self.0[x]];
+            x = self.0[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            // Keep the smaller index as root so classes follow input order.
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            self.0[hi] = lo;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Same,
+    Min,
+    Source,
+    Max,
+    Sink,
+}
+
+/// One ranking problem over `n` units.
+struct Level {
+    n: usize,
+    /// (tail, head, minlen, weight)
+    edges: Vec<(usize, usize, i64, i64)>,
+    sets: Vec<(Kind, Vec<usize>)>,
+}
+
+fn solve(level: &Level) -> Vec<i64> {
+    let n = level.n;
+    let mut uf = Uf((0..n).collect());
+    let mut min_units: Vec<usize> = Vec::new();
+    let mut max_units: Vec<usize> = Vec::new();
+    let (mut source, mut sink) = (false, false);
+    for (kind, units) in &level.sets {
+        for w in units.windows(2) {
+            uf.union(w[0], w[1]);
+        }
+        match kind {
+            Kind::Min => min_units.extend(units),
+            Kind::Source => {
+                min_units.extend(units);
+                source = true;
+            }
+            Kind::Max => max_units.extend(units),
+            Kind::Sink => {
+                max_units.extend(units);
+                sink = true;
+            }
+            Kind::Same => {}
+        }
+    }
+    for w in min_units.windows(2) {
+        uf.union(w[0], w[1]);
+    }
+    for w in max_units.windows(2) {
+        uf.union(w[0], w[1]);
+    }
+    let class: Vec<usize> = (0..n).map(|v| uf.find(v)).collect();
+    let min_class = min_units.first().map(|&v| class[v]);
+    let max_class = max_units.first().map(|&v| class[v]);
+    let mut edges: Vec<(usize, usize, i64, i64)> = Vec::new();
+    for &(t, h, minlen, weight) in &level.edges {
+        let (mut t, mut h) = (class[t], class[h]);
+        if t == h {
+            continue;
+        }
+        let mut minlen = minlen;
+        if Some(h) == min_class || Some(t) == max_class {
+            std::mem::swap(&mut t, &mut h);
+            minlen = minlen.max(0);
+        }
+        edges.push((t, h, minlen, weight));
+    }
+    // Break cycles: DFS in input order, reversing edges that point back into the stack.
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (i, e) in edges.iter().enumerate() {
         out[e.0].push(i);
     }
-    // Break cycles: DFS in input order, reversing edges that point back into the stack.
     let mut state = vec![0u8; n];
     let mut reverse = vec![false; edges.len()];
     for root in 0..n {
-        if state[root] != 0 {
+        if class[root] != root || state[root] != 0 {
             continue;
         }
         let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
@@ -46,25 +120,156 @@ pub fn rank(ctx: &Ctx) -> Vec<i32> {
             }
         }
     }
-    // Longest path: visit the DAG in topological order, pushing each head at
-    // least one rank below its tail.
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut indeg = vec![0usize; n];
-    for (&(t, h), &rev) in edges.iter().zip(&reverse) {
-        let (t, h) = if rev { (h, t) } else { (t, h) };
-        succ[t].push(h);
-        indeg[h] += 1;
+    let mut ns_edges: Vec<ns::Edge> = edges
+        .iter()
+        .zip(&reverse)
+        .map(|(&(t, h, minlen, weight), &rev)| {
+            if rev {
+                // A reversed edge keeps its length requirement in the new direction.
+                ns::Edge {
+                    tail: h,
+                    head: t,
+                    minlen: minlen.abs(),
+                    weight,
+                }
+            } else {
+                ns::Edge {
+                    tail: t,
+                    head: h,
+                    minlen,
+                    weight,
+                }
+            }
+        })
+        .collect();
+    for v in 0..n {
+        if class[v] != v {
+            continue;
+        }
+        if let Some(m) = min_class
+            && m != v
+        {
+            ns_edges.push(ns::Edge {
+                tail: m,
+                head: v,
+                minlen: if source { 1 } else { 0 },
+                weight: 0,
+            });
+        }
+        if let Some(m) = max_class
+            && m != v
+        {
+            ns_edges.push(ns::Edge {
+                tail: v,
+                head: m,
+                minlen: if sink { 1 } else { 0 },
+                weight: 0,
+            });
+        }
     }
-    let mut rank = vec![0i32; n];
-    let mut ready: Vec<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
-    while let Some(v) = ready.pop() {
-        for &h in &succ[v] {
-            rank[h] = rank[h].max(rank[v] + 1);
-            indeg[h] -= 1;
-            if indeg[h] == 0 {
-                ready.push(h);
+    let r = ns::solve(n, &ns_edges, usize::MAX);
+    (0..n).map(|v| r[class[v]]).collect()
+}
+
+fn set_kind(r: &str) -> Option<Kind> {
+    Some(match r {
+        "same" => Kind::Same,
+        "min" => Kind::Min,
+        "source" => Kind::Source,
+        "max" => Kind::Max,
+        "sink" => Kind::Sink,
+        _ => return None,
+    })
+}
+
+/// Returns the rank of every real node (0-based).
+pub fn rank(ctx: &Ctx) -> Vec<i32> {
+    let g = ctx.g;
+    let n = g.nodes.len();
+    // Edges usable for ranking: (tail, head, minlen, weight).
+    let redges: Vec<(NodeId, NodeId, i64, i64)> = g
+        .edges
+        .iter()
+        .filter(|e| attr_bool(e.attrs.get("constraint")) != Some(false) && e.tail != e.head)
+        .map(|e| {
+            let minlen = attr_f64(e.attrs.get("minlen")).unwrap_or(1.0).max(0.0) as i64;
+            let weight = attr_f64(e.attrs.get("weight")).unwrap_or(1.0).max(0.0) as i64;
+            (e.tail, e.head, minlen, weight)
+        })
+        .collect();
+    let mut level = Level {
+        n,
+        edges: redges.clone(),
+        sets: Vec::new(),
+    };
+    for sg in &g.subgraphs {
+        if let Some(k) = sg.attrs.get("rank").and_then(set_kind)
+            && !sg.nodes.is_empty()
+        {
+            level.sets.push((k, sg.nodes.clone()));
+        }
+    }
+    let mut r = solve(&level);
+    balance(ctx, &redges, &mut r);
+    r.into_iter().map(|r| r as i32).collect()
+}
+
+/// Rank balancing (section 2.4): a node with equal in- and out-edge weight can sit
+/// on any rank between its neighbors; move it to the least crowded one.
+fn balance(ctx: &Ctx, edges: &[(NodeId, NodeId, i64, i64)], rank: &mut [i64]) {
+    let n = rank.len();
+    // Nodes in rank constraints keep their rank.
+    let mut fixed = vec![false; n];
+    for sg in &ctx.g.subgraphs {
+        if sg.attrs.get("rank").and_then(set_kind).is_some() {
+            for &v in &sg.nodes {
+                fixed[v] = true;
             }
         }
     }
-    rank
+    let mut inw = vec![0i64; n];
+    let mut outw = vec![0i64; n];
+    // (neighbor, minlen, neighbor is above)
+    let mut adj: Vec<Vec<(usize, i64, bool)>> = vec![Vec::new(); n];
+    for &(t, h, minlen, w) in edges {
+        let (a, b) = if rank[t] <= rank[h] { (t, h) } else { (h, t) };
+        if rank[a] == rank[b] {
+            fixed[a] = true;
+            fixed[b] = true;
+            continue;
+        }
+        outw[a] += w;
+        inw[b] += w;
+        adj[a].push((b, minlen, false));
+        adj[b].push((a, minlen, true));
+    }
+    let maxr = rank.iter().copied().max().unwrap_or(0).max(0) as usize;
+    let mut count = vec![0usize; maxr + 1];
+    for &r in rank.iter() {
+        count[r as usize] += 1;
+    }
+    for v in 0..n {
+        if fixed[v] || inw[v] != outw[v] || inw[v] == 0 {
+            continue;
+        }
+        let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+        for &(u, minlen, above) in &adj[v] {
+            if above {
+                lo = lo.max(rank[u] + minlen);
+            } else {
+                hi = hi.min(rank[u] - minlen);
+            }
+        }
+        let mut best = rank[v];
+        for r in lo.max(0)..=hi.min(maxr as i64) {
+            if count[r as usize] < count[best as usize] {
+                best = r;
+            }
+        }
+        if best != rank[v] {
+            count[rank[v] as usize] -= 1;
+            count[best as usize] += 1;
+            rank[v] = best;
+        }
+    }
 }

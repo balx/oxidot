@@ -40,7 +40,7 @@ fn run(args: &[&str], stdin: &str) -> (String, String, bool) {
 #[test]
 fn all_test_graphs_render() {
     let files = graphs();
-    assert!(files.len() >= 3);
+    assert!(files.len() >= 4);
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
         let g = oxidot::parse(&src).unwrap();

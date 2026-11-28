@@ -1,6 +1,7 @@
 //! The `dot` layered layout: rank assignment, crossing minimization, coordinate
 //! assignment and spline routing (Gansner, Koutsofios, North, Vo 1993).
 
+pub mod ns;
 mod order;
 mod position;
 mod rank;

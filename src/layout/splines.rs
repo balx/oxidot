@@ -276,6 +276,13 @@ fn edge_style(ctx: &Ctx, a: &Attrs) -> EdgeStyle {
 
 pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let g = ctx.g;
+    let nr = lg.ranks.len();
+    let mut above = vec![0.0f64; nr];
+    let mut ry = vec![0.0f64; nr];
+    for nd in &lg.nodes {
+        above[nd.rank] = above[nd.rank].max(nd.ht_above);
+        ry[nd.rank] = nd.y;
+    }
     let mut edges: Vec<EdgeLayout> = vec![EdgeLayout::default(); g.edges.len()];
 
     for chain in &lg.chains {
@@ -303,6 +310,34 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             if chain.reversed {
                 pts.reverse();
             }
+            edges[e] = EdgeLayout {
+                points: pts,
+                ..Default::default()
+            };
+        }
+    }
+
+    // Flat edges (same rank).
+    for f in &lg.flats {
+        let (t, h) = (f.tail, f.head);
+        let (tn, hn) = (&lg.nodes[t], &lg.nodes[h]);
+        let (l, r) = if tn.x <= hn.x { (tn, hn) } else { (hn, tn) };
+        let adjacent = r.order == l.order + 1;
+        let rank = tn.rank;
+        for (i, &e) in f.edges.iter().enumerate() {
+            let ed = &g.edges[e];
+            let (s, d) = (&lg.nodes[ed.tail], &lg.nodes[ed.head]);
+            let a = P::new(s.x, s.y);
+            let b = P::new(d.x, d.y);
+            let pts = if adjacent && i == 0 {
+                line_bezier(&[a, b])
+            } else {
+                // Arc above the rank, higher for each further edge.
+                let lvl = if adjacent { i } else { i + 1 } as f64;
+                let top = ry[rank] - above[rank] - 6.0 - 14.0 * (lvl - 1.0);
+                let lift = (ry[rank] - top) * 4.0 / 3.0;
+                vec![a, P::new(a.x, a.y - lift), P::new(b.x, b.y - lift), b]
+            };
             edges[e] = EdgeLayout {
                 points: pts,
                 ..Default::default()
