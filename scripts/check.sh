@@ -18,4 +18,6 @@ for f in "$@"; do
   hd=$(python3 "$here/overlaps.py" "$out/$n.dot.svg" | awk '{print $2}')
   hf=$(python3 "$here/overlaps.py" "$out/$n.fast.svg" | awk '{print $2}')
   printf "%-24s %8s %8s %8s %8s %8s %8s\n" "$n" "$cd_" "$cf" "$pd" "$pf" "$hd" "$hf"
-done | tee /dev/stderr | awk '{a+=$2; b+=$3; c+=$4; d+=$5; e+=$6; f+=$7} END {printf "%-24s %8d %8d %8d %8d %8d %8d\n", "TOTAL", a, b, c, d, e, f}'
+done > "$out/rows.txt"
+cat "$out/rows.txt"
+awk '{a+=$2; b+=$3; c+=$4; d+=$5; e+=$6; f+=$7} END {printf "%-24s %8d %8d %8d %8d %8d %8d\n", "TOTAL", a, b, c, d, e, f}' "$out/rows.txt"

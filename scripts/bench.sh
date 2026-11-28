@@ -41,17 +41,16 @@ sum=$OUT/summary.md
 } > "$sum"
 files=()
 for n in $NAMES; do files+=("$GALLERY/$n.gv"); done
-OXIDOT=$BIN "$ROOT/scripts/check.sh" "$work/cmp" "${files[@]}" > "$work/total.txt" 2> "$work/rows.txt"
-cat "$work/rows.txt" "$work/total.txt" # keep the per-graph rows in the log too
+# Per-graph rows then a TOTAL row, also kept in the log.
+OXIDOT=$BIN "$ROOT/scripts/check.sh" "$work/cmp" "${files[@]}" | tee "$work/check.txt"
 # Columns: graph, intersections dot/oxidot, crossing pairs dot/oxidot, edges through nodes dot/oxidot.
 {
   echo "| Graph | pairs dot | pairs oxidot | intersections dot | intersections oxidot | through nodes dot | through nodes oxidot |"
   echo "|---|---:|---:|---:|---:|---:|---:|"
-  cat "$work/rows.txt" "$work/total.txt" |
+  cat "$work/check.txt" |
     awk 'NF == 7 && $1 != "graph" {printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1, $4, $5, $2, $3, $6, $7}'
   echo
 } >> "$sum"
-cat "$work/total.txt"
 
 python3 "$ROOT/scripts/gen_graph.py" 500 750 > "$work/medium.gv"
 python3 "$ROOT/scripts/gen_graph.py" 5000 7500 > "$work/large.gv"
