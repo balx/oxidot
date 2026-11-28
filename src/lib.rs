@@ -3,5 +3,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod graph;
+pub mod parse;
 
 pub use graph::{Attrs, EdgeId, Graph, NodeId, SubgraphId};
+pub use parse::{ParseError, parse, parse_all};
