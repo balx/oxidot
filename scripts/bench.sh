@@ -42,6 +42,7 @@ sum=$OUT/summary.md
 files=()
 for n in $NAMES; do files+=("$GALLERY/$n.gv"); done
 OXIDOT=$BIN "$ROOT/scripts/check.sh" "$work/cmp" "${files[@]}" > "$work/total.txt" 2> "$work/rows.txt"
+cat "$work/rows.txt" "$work/total.txt" # keep the per-graph rows in the log too
 # Columns: graph, intersections dot/oxidot, crossing pairs dot/oxidot, edges through nodes dot/oxidot.
 {
   echo "| Graph | pairs dot | pairs oxidot | intersections dot | intersections oxidot | through nodes dot | through nodes oxidot |"
