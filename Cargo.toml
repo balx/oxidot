@@ -1,0 +1,25 @@
+[package]
+name = "oxidot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "A fast, dependency-free Graphviz dot layout engine and SVG renderer"
+readme = "README.md"
+keywords = ["graphviz", "dot", "graph", "layout", "svg"]
+categories = ["visualization", "command-line-utilities", "wasm"]
+
+[lib]
+name = "oxidot"
+
+[[bin]]
+name = "oxidot"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
