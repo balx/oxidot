@@ -4,7 +4,8 @@
 
 **Graphviz `dot` as one small, dependency-free Rust binary and crate.**
 Same DOT language, same layered layout algorithm, SVG that looks like dot's,
-in a fast binary of about 900 KB that also builds to WebAssembly.
+in a binary of about 900 KB that also builds to WebAssembly. On a GitHub
+runner it is 3-194x faster than dot, with fewer edge crossings overall.
 
 ```sh
 oxidot -Tsvg graph.gv -o graph.svg      # drop-in for the common dot invocation
@@ -38,36 +39,44 @@ formatting), so tools and CSS that post-process dot SVG keep working.
 
 ## Fast
 
-The timings against dot come from the
-[Benchmark workflow](https://github.com/balx/oxidot/actions/workflows/bench.yml)
-on a GitHub runner.
+Measured on a GitHub-hosted runner (`ubuntu-latest`, 4 cores, Linux) by the
+[Benchmark workflow](https://github.com/balx/oxidot/actions/runs/46172984693),
+`hyperfine -N`, SVG output, against dot from Graphviz 15.1.1 (from the repo's
+Nix flake). Medium, large and x-large are synthetic layered graphs from
+`scripts/gen_graph.py`.
+
+| Graph | dot | oxidot | Speedup | Peak memory (dot / oxidot) |
+|---|---:|---:|---:|---:|
+| small (5 nodes) | 30.4 ms ± 0.3 | 1.3 ms ± 0.0 | 23.7x | 16.1 / 3.7 MiB |
+| gallery `unix.gv` (41 nodes) | 32.8 ms ± 0.3 | 2.6 ms ± 0.0 | 12.8x | 16.4 / 4.0 MiB |
+| medium (500 nodes, 750 edges) | 122.5 ms ± 0.5 | 36.1 ms ± 0.2 | 3.4x | 19.9 / 7.6 MiB |
+| large (5,000 nodes, 7,500 edges) | 11.0 s ± 0.9 | 0.300 s ± 0.007 | 36.7x | 61.7 / 26.6 MiB |
+| x-large (10,000 nodes, 15,000 edges), one run | 2.9 min | 0.9 s | 194x | 120.7 / 51.1 MiB |
 
 Mid-sized graphs (a few hundred nodes) run dot's own algorithms end to end:
 network simplex for x coordinates and crossing minimization from four starting
-orders (run on parallel threads). Above 2 500 layered nodes oxidot switches x
-coordinates to Brandes-Köpf (linear time) and uses a single
-crossing-minimization start with fewer passes, which is where dot's
-superlinear phases explode.
+orders (run on parallel threads), so the gain there is smallest. Above 2 500
+layered nodes oxidot switches x coordinates to Brandes-Köpf (linear time) and
+uses a single crossing-minimization start with fewer passes, which is where
+dot's superlinear phases explode.
 
 ## Layout quality: crossings and edges through nodes
 
 Measured on the final SVG of both tools, the same way for both
 (`scripts/check.sh`, which runs `scripts/crossings.py` and
-`scripts/overlaps.py`), over the 23 directed examples of the Graphviz gallery.
-The counts do not depend on the machine; the
-[Benchmark workflow](https://github.com/balx/oxidot/actions/workflows/bench.yml)
-reproduces them with dot from the flake:
+`scripts/overlaps.py`), over the 23 directed examples of the Graphviz gallery,
+by the same benchmark run:
 
 | | dot | oxidot |
 |---|---:|---:|
-| Crossing edge pairs (edges sharing no node) | 616 | 528 |
-| All curve intersections | 778 | 722 |
+| Crossing edge pairs (edges sharing no node) | 608 | 528 |
+| All curve intersections | 793 | 722 |
 | Edges passing through a node | 2 | 0 |
 | Graphs with fewer / same / more crossing pairs than dot | | 7 / 10 / 6 |
 
 "All curve intersections" also counts edges that fan into the same node and
 touch several times on the way in (ninja's 158 are almost all of that kind:
-it has 10 real crossing pairs to dot's 11).
+it has 10 real crossing pairs to dot's 12).
 
 <details><summary>Per graph</summary>
 
@@ -80,22 +89,22 @@ it has 10 real crossing pairs to dot's 11).
 | fsm | 0 | 1 | 0 | 1 | 0 | 0 |
 | Genetic_Programming | 0 | 0 | 0 | 0 | 0 | 0 |
 | git | 0 | 0 | 0 | 0 | 0 | 0 |
-| go-package | 39 | 35 | 40 | 36 | 0 | 0 |
+| go-package | 38 | 35 | 40 | 36 | 0 | 0 |
 | hello | 0 | 0 | 0 | 0 | 0 | 0 |
 | kennedyanc | 7 | 7 | 9 | 9 | 0 | 0 |
 | Linux_kernel_diagram | 0 | 1 | 0 | 1 | 1 | 0 |
 | lion_share | 6 | 4 | 6 | 4 | 0 | 0 |
 | neural-network | 0 | 0 | 0 | 0 | 0 | 0 |
-| ninja | 11 | 10 | 130 | 158 | 0 | 0 |
+| ninja | 12 | 10 | 154 | 158 | 0 | 0 |
 | pprof | 1 | 2 | 1 | 2 | 0 | 0 |
-| profile | 51 | 41 | 70 | 52 | 0 | 0 |
+| profile | 50 | 41 | 69 | 52 | 0 | 0 |
 | psg | 1 | 1 | 1 | 1 | 0 | 0 |
 | sdh | 30 | 25 | 31 | 25 | 0 | 0 |
-| siblings | 397 | 329 | 409 | 351 | 0 | 0 |
+| siblings | 389 | 329 | 401 | 351 | 0 | 0 |
 | switch | 20 | 20 | 20 | 20 | 0 | 0 |
 | UML_Class_diagram | 0 | 0 | 1 | 2 | 1 | 0 |
 | unix | 2 | 3 | 2 | 4 | 0 | 0 |
-| world | 48 | 42 | 51 | 43 | 0 | 0 |
+| world | 49 | 42 | 51 | 43 | 0 | 0 |
 
 </details>
 
