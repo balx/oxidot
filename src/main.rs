@@ -69,7 +69,7 @@ fn parse_args() -> Result<Opts, String> {
                 eprintln!("oxidot version {} (dot layout)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "-?" | "-h" | "--" => {
+            "-?" | "-h" => {
                 println!("{HELP}");
                 std::process::exit(0);
             }

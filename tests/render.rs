@@ -84,6 +84,10 @@ fn cli_stdin_stdout_and_formats() {
     assert!(ok && plain.starts_with("graph 1 ") && plain.ends_with("stop\n"));
     let (_, err, ok) = run(&["-Tpng"], "digraph { a }");
     assert!(!ok && err.contains("not recognized"));
+    let (version, _, ok) = run(&["--version"], "");
+    assert!(ok && version.starts_with("oxidot "), "{version}");
+    let (help, _, ok) = run(&["--help"], "");
+    assert!(ok && help.starts_with("Usage: oxidot"), "{help}");
 }
 
 #[test]
