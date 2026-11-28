@@ -1,4 +1,4 @@
-//! oxidot: a clean-room reimplementation of the Graphviz `dot` layout engine.
+#![doc = include_str!("../README.md")]
 // Index loops read better than iterator chains in the graph algorithms.
 #![allow(clippy::needless_range_loop)]
 
@@ -15,6 +15,8 @@ pub mod record;
 pub mod shapes;
 pub mod svg;
 pub mod text;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;
 
 pub use graph::{Attrs, EdgeId, Graph, NodeId, SubgraphId};
 pub use layout::{Layout, layout};

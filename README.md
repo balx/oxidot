@@ -2,7 +2,7 @@
 
 **Graphviz `dot` as one small, dependency-free Rust binary and crate.**
 Same DOT language, same layered layout algorithm, SVG that looks like dot's,
-5-75x faster, and about 900 KB.
+5-75x faster, about 900 KB, and it builds to WebAssembly.
 
 ```sh
 oxidot -Tsvg graph.gv -o graph.svg      # drop-in for the common dot invocation
@@ -144,6 +144,65 @@ and rendering continues.
 PNG, PDF and other raster/vector formats are out of scope for a zero-dependency
 build: render the SVG with any SVG tool (`rsvg-convert`, a browser, resvg).
 
+## Library
+
+```toml
+[dependencies]
+oxidot = { git = "https://github.com/<you>/oxidot" }
+```
+
+```rust
+// From DOT source to SVG.
+let svg = oxidot::render_svg("digraph { a -> b [label=hi] }")?;
+
+// Or build a graph in code and read back the geometry.
+let mut g = oxidot::Graph::new();                 // a digraph
+g.set_graph_attr("rankdir", "LR");
+let a = g.add_node("a");
+let b = g.add_node("b");
+for n in [a, b] {
+    // Fixed node sizes in inches, e.g. measured by your own renderer.
+    g.set_node_attr(n, "shape", "box");
+    g.set_node_attr(n, "width", "1.5");
+    g.set_node_attr(n, "height", "0.6");
+    g.set_node_attr(n, "fixedsize", "true");
+    g.set_node_attr(n, "label", "");
+}
+let e = g.add_edge(a, b);
+g.set_edge_attr(e, "label", "uses");
+let c = g.add_subgraph("cluster_pkg", None);         // clusters are named cluster*
+g.add_to_subgraph(c, b);
+g.set_subgraph_attr(c, "label", "package");
+
+let lay = oxidot::layout(&g);
+// All coordinates are points (1/72 in), origin top-left, y down.
+let n = &lay.nodes[a];          // center n.pos, size n.width x n.height
+let el = &lay.edges[e];         // el.points: cubic Bezier, 1 + 3k control points
+let arrow = el.head_arrow;      // Some(Arrow { base, tip }) when the edge has a head
+let label = &el.label;          // Some(LabelLayout { pos (center), width, height, .. })
+let cl = &lay.clusters[0];      // cl.rect, cl.label
+# Ok::<(), oxidot::ParseError>(())
+```
+
+The main types: `Graph` (nodes, edges, nested subgraphs, string attributes
+exactly as in DOT), `Layout { width, height, nodes, edges, clusters, label,
+warnings }`, `NodeLayout`, `EdgeLayout`, `ClusterLayout`. Rank constraints are
+ordinary subgraphs with `rank=same|min|max|source|sink`; edges take `minlen`,
+`weight`, `constraint`, ports (`tailport`, `headport`). `oxidot::text::Font`
+exposes the built-in text measurement, and `oxidot::svg::render` turns a
+`Layout` into SVG.
+
+### WebAssembly
+
+```sh
+cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown   # oxidot.wasm, ~690 KB
+node scripts/wasm-smoke.mjs target/wasm32-unknown-unknown/release/oxidot.wasm
+```
+
+The module exports a tiny C ABI (`oxidot_alloc`, `oxidot_render`,
+`oxidot_free`, see `src/wasm.rs`), so it runs in browsers and edge runtimes
+without wasm-bindgen.
+
 ## What is supported
 
 | Area | Status |
@@ -189,7 +248,11 @@ python3 scripts/crossings.py out.svg         # crossings of one dot or oxidot SV
 python3 scripts/overlaps.py -v out.svg       # edges passing through nodes
 python3 scripts/gen_graph.py 5000 7500 > large.gv
 OXIDOT_TIMING=1 oxidot large.gv -o /dev/null   # per-phase timings
+OXIDOT_DUMP=/tmp/dump my-embedding-app          # every graph given to layout() saved as DOT
 ```
+
+`Graph::to_dot()` writes any graph (also one built through the API) back as DOT,
+which is how the `tests/graphs/plantuml-*.gv` regressions were captured.
 
 ### Clean room
 

@@ -122,6 +122,27 @@ fn large_graph_lays_out() {
     assert!(lay.edges.iter().all(|e| e.points.len() >= 4));
 }
 
+#[test]
+fn library_api_builds_graphs() {
+    let mut g = oxidot::Graph::new();
+    let a = g.add_node("a");
+    let b = g.add_node("b");
+    g.set_node_attr(a, "shape", "box");
+    g.set_node_attr(a, "width", "2");
+    let e = g.add_edge(a, b);
+    g.set_edge_attr(e, "label", "uses");
+    let c = g.add_subgraph("cluster_x", None);
+    g.add_to_subgraph(c, b);
+    let lay = oxidot::layout(&g);
+    assert!((lay.nodes[a].width - 144.0).abs() < 1e-9);
+    assert!(lay.nodes[a].pos.y < lay.nodes[b].pos.y);
+    assert!(lay.edges[e].label.is_some());
+    assert_eq!(lay.clusters.len(), 1);
+    let r = lay.clusters[0].rect;
+    let p = lay.nodes[b].pos;
+    assert!(r.x < p.x && p.x < r.x + r.width && r.y < p.y && p.y < r.y + r.height);
+}
+
 fn bez(c: &[oxidot::layout::Point], t: f64) -> (f64, f64) {
     let mt = 1.0 - t;
     let (a, b, cc, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
@@ -139,6 +160,13 @@ fn samples(pts: &[oxidot::layout::Point]) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+fn load(name: &str) -> (oxidot::Graph, oxidot::Layout) {
+    let path = format!("{}/tests/graphs/{name}", env!("CARGO_MANIFEST_DIR"));
+    let g = oxidot::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let lay = oxidot::layout(&g);
+    (g, lay)
 }
 
 #[test]
@@ -163,5 +191,86 @@ fn edges_do_not_cross_other_nodes() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn html_cluster_label_respects_fixedsize() {
+    // Regression (pumlsvg): FIXEDSIZE/WIDTH was ignored for cluster labels.
+    let src = r#"digraph { subgraph cluster_x {
+        label=<<TABLE BORDER="0" CELLPADDING="0" CELLSPACING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="150" HEIGHT="20">a very long text that would be wide</TD></TR></TABLE>>;
+        a } }"#;
+    let lay = oxidot::layout(&oxidot::parse(src).unwrap());
+    let w = lay.clusters[0].rect.width;
+    assert!((166.0..200.0).contains(&w), "cluster width {w}");
+}
+
+#[test]
+fn cluster_margins_keep_siblings_apart() {
+    // Regression (pumlsvg): wide labels grew clusters into their siblings.
+    let src = r#"digraph {
+        subgraph cluster_a { margin=14; label="A rather long cluster title"; a1 -> a2 }
+        subgraph cluster_b { margin=14; label="Another long cluster title"; b1 -> b2 }
+        x -> a1; x -> b1 }"#;
+    let g = oxidot::parse(src).unwrap();
+    let lay = oxidot::layout(&g);
+    let (a, b) = (lay.clusters[0].rect, lay.clusters[1].rect);
+    let disjoint = a.x + a.width <= b.x
+        || b.x + b.width <= a.x
+        || a.y + a.height <= b.y
+        || b.y + b.height <= a.y;
+    assert!(disjoint, "{a:?} overlaps {b:?}");
+    for (c, members) in [(a, ["a1", "a2"]), (b, ["b1", "b2"])] {
+        for m in members {
+            let n = &lay.nodes[g.find_node(m).unwrap()];
+            assert!(
+                n.pos.x - n.width / 2.0 >= c.x + 14.0 - 0.01,
+                "{m} too close to its cluster's left side"
+            );
+            assert!(
+                n.pos.x + n.width / 2.0 <= c.x + c.width - 14.0 + 0.01,
+                "{m} too close to its cluster's right side"
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_labels_stay_next_to_their_edge() {
+    // Regression (pumlsvg state-composite): labels landed far from the spline.
+    let (g, lay) = load("plantuml-state-composite.gv");
+    for (ei, el) in lay.edges.iter().enumerate() {
+        let Some(l) = &el.label else { continue };
+        let pts = samples(&el.points);
+        let near = pts
+            .iter()
+            .map(|&(x, y)| {
+                let dx = ((x - l.pos.x).abs() - l.width / 2.0).max(0.0);
+                let dy = ((y - l.pos.y).abs() - l.height / 2.0).max(0.0);
+                dx.hypot(dy)
+            })
+            .fold(f64::MAX, f64::min);
+        assert!(
+            near < 8.0,
+            "label of edge {ei} ({:?}) is {near:.1}pt from its edge",
+            g.edges[ei].attrs.get("label").map(|_| "html")
+        );
+    }
+}
+
+#[test]
+fn short_labelled_edge_stays_short() {
+    // Regression (pumlsvg class-showcase): Circle -> Point looped far right.
+    let (g, lay) = load("plantuml-class-showcase.gv");
+    let e = g
+        .edges
+        .iter()
+        .position(|e| g.nodes[e.tail].name == "e2" && g.nodes[e.head].name == "e4")
+        .unwrap();
+    let (t, h) = (&lay.nodes[g.edges[e].tail], &lay.nodes[g.edges[e].head]);
+    let right = (t.pos.x + t.width / 2.0).max(h.pos.x + h.width / 2.0);
+    let left = (t.pos.x - t.width / 2.0).min(h.pos.x - h.width / 2.0);
+    for (x, _) in samples(&lay.edges[e].points) {
+        assert!(x > left - 5.0 && x < right + 5.0, "edge wanders to x={x}");
     }
 }

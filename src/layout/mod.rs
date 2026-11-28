@@ -524,6 +524,15 @@ fn settings(g: &Graph) -> Settings {
 
 /// Lays out a graph with the dot algorithm.
 pub fn layout(g: &Graph) -> Layout {
+    // Debug aid for embedders: OXIDOT_DUMP=dir writes each laid-out graph as DOT.
+    if let Some(dir) = std::env::var_os("OXIDOT_DUMP") {
+        let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("graph{n}.gv")),
+            g.to_dot(),
+        )
+        .ok();
+    }
     let mut warnings = Vec::new();
     let s = settings(g);
     let mut nodes = prepare_nodes(g, &s, &mut warnings);

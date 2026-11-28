@@ -1,0 +1,42 @@
+digraph "" {
+  "nodesep"="0.4861";
+  "ranksep"="0.8333";
+  "compound"="true";
+  "s0" ["shape"="rect", "fixedsize"="true", "label"="", "width"="0.2778", "height"="0.2778"];
+  "s1" ["shape"="point", "width"="0.01", "style"="invis"];
+  "s2" ["shape"="rect", "fixedsize"="true", "label"="", "width"="0.2778", "height"="0.2778"];
+  "s3" ["shape"="rect", "fixedsize"="true", "label"="", "width"="0.6944", "height"="0.6944"];
+  "s4" ["shape"="point", "width"="0.01", "style"="invis"];
+  "s5" ["shape"="rect", "fixedsize"="true", "label"="", "width"="0.2778", "height"="0.2778"];
+  "s6" ["shape"="rect", "fixedsize"="true", "label"="", "width"="2.1470", "height"="0.6944"];
+  "s7" ["shape"="rect", "fixedsize"="true", "label"="", "width"="2.0155", "height"="0.6944"];
+  subgraph "cluster_1" {
+    "nodesep"="0.4861";
+    "ranksep"="0.8333";
+    "compound"="true";
+    "label"="NotShooting";
+    "fontsize"="21.9";
+    "s1";
+    "s2";
+    "s3";
+  }
+  subgraph "cluster_4" {
+    "nodesep"="0.4861";
+    "ranksep"="0.8333";
+    "compound"="true";
+    "label"="Configuring";
+    "fontsize"="21.9";
+    "s4";
+    "s5";
+    "s6";
+    "s7";
+  }
+  "s0" -> "s1" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "lhead"="cluster_1"];
+  "s2" -> "s3" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5"];
+  "s3" -> "s4" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "lhead"="cluster_4", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="58" HEIGHT="16"></TD></TR></TABLE>>];
+  "s4" -> "s3" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "ltail"="cluster_4", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="58" HEIGHT="16"></TD></TR></TABLE>>];
+  "s5" -> "s6" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5"];
+  "s6" -> "s7" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="81" HEIGHT="16"></TD></TR></TABLE>>];
+  "s7" -> "s6" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="139" HEIGHT="16"></TD></TR></TABLE>>];
+  "s7" -> "s6" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowtail"="none", "arrowsize"="0.5", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="122" HEIGHT="16"></TD></TR></TABLE>>];
+}

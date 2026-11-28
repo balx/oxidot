@@ -1,0 +1,14 @@
+digraph "" {
+  "nodesep"="0.4861";
+  "ranksep"="0.8333";
+  "e0" ["shape"="rect", "fixedsize"="true", "label"="", "width"="2.3265", "height"="1.1194"];
+  "e1" ["shape"="rect", "fixedsize"="true", "label"="", "width"="2.4784", "height"="1.1194"];
+  "e2" ["shape"="rect", "fixedsize"="true", "label"="", "width"="1.8140", "height"="1.1194"];
+  "e3" ["shape"="rect", "fixedsize"="true", "label"="", "width"="1.8327", "height"="1.3457"];
+  "e4" ["shape"="rect", "fixedsize"="true", "label"="", "width"="1.3280", "height"="1.1194"];
+  "e0" -> "e1" ["minlen"="1", "dir"="both", "arrowhead"="none", "arrowtail"="normal", "arrowsize"="1.800"];
+  "e0" -> "e2" ["minlen"="1", "dir"="both", "arrowhead"="none", "arrowtail"="normal", "arrowsize"="1.800"];
+  "e1" -> "e3" ["minlen"="1", "dir"="both", "arrowhead"="none", "arrowtail"="normal", "arrowsize"="1.800"];
+  "e1" -> "e4" ["minlen"="1", "dir"="both", "arrowhead"="none", "arrowtail"="normal", "arrowsize"="1.200", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="52" HEIGHT="16"></TD></TR></TABLE>>, "taillabel"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="9" HEIGHT="16"></TD></TR></TABLE>>, "headlabel"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="24" HEIGHT="16"></TD></TR></TABLE>>];
+  "e2" -> "e4" ["minlen"="1", "dir"="both", "arrowhead"="normal", "arrowsize"="0.500", "arrowtail"="none", "label"=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="42" HEIGHT="16"></TD></TR></TABLE>>];
+}
