@@ -1,6 +1,6 @@
 //! Network simplex (Gansner et al. 1993, section 2.3): finds integer node values
 //! `rank` minimizing sum(weight * (rank[head] - rank[tail])) subject to
-//! rank[head] - rank[tail] >= minlen. Used for ranking.
+//! rank[head] - rank[tail] >= minlen. Used for both ranking and x coordinates.
 
 #[derive(Clone, Copy, Debug)]
 pub struct Edge {
@@ -374,9 +374,65 @@ impl Solver<'_> {
     }
 }
 
+impl Solver<'_> {
+    /// Centers subtrees hanging off zero-cut-value tree edges within their slack:
+    /// moving them does not change the cost, and centering looks balanced.
+    fn balance(&mut self, tree_edges: &[usize]) {
+        let mut budget: usize = 4_000_000;
+        for &f in tree_edges {
+            if !self.in_tree[f] || self.cut[f] != 0 {
+                continue;
+            }
+            let fe = self.edges[f];
+            let sub = if self.lim[fe.tail] < self.lim[fe.head] {
+                fe.tail
+            } else {
+                fe.head
+            };
+            let size = self.lim[sub] - self.low[sub] + 1;
+            if size > budget {
+                continue;
+            }
+            budget -= size;
+            let (mut lo, mut hi) = (i64::MIN, i64::MAX);
+            for l in self.low[sub]..=self.lim[sub] {
+                let v = self.by_lim[l];
+                for &e in &self.adj[v] {
+                    let ed = &self.edges[e];
+                    let other = if ed.tail == v { ed.head } else { ed.tail };
+                    if self.in_subtree(other, sub) {
+                        continue;
+                    }
+                    let s = self.slack(e);
+                    if ed.tail == v {
+                        hi = hi.min(s);
+                    } else {
+                        lo = lo.max(-s);
+                    }
+                }
+            }
+            if lo == i64::MIN || hi == i64::MAX || lo >= hi {
+                continue;
+            }
+            let delta = (lo + hi).div_euclid(2);
+            if delta != 0 {
+                for l in self.low[sub]..=self.lim[sub] {
+                    let v = self.by_lim[l];
+                    self.rank[v] += delta;
+                }
+            }
+        }
+    }
+}
+
 /// Solves the problem for all components. `max_iter` bounds the pivots per component.
 /// Returns values normalized so that the minimum is zero within each component.
 pub fn solve(n: usize, edges: &[Edge], max_iter: usize) -> Vec<i64> {
+    solve_with(n, edges, max_iter, false)
+}
+
+/// Like `solve`, optionally centering free subtrees afterwards (for x coordinates).
+pub fn solve_with(n: usize, edges: &[Edge], max_iter: usize, balance: bool) -> Vec<i64> {
     let mut adj = vec![Vec::new(); n];
     for (i, e) in edges.iter().enumerate() {
         adj[e.tail].push(i);
@@ -455,6 +511,9 @@ pub fn solve(n: usize, edges: &[Edge], max_iter: usize) -> Vec<i64> {
             };
             s.exchange(f, e);
             iter += 1;
+        }
+        if balance {
+            s.balance(&tree_edges);
         }
         let min = comp.iter().map(|&v| s.rank[v]).min().unwrap_or(0);
         for &v in comp {

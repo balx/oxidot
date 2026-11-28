@@ -1,7 +1,7 @@
 //! Layered graph construction (virtual nodes for long edges) and
 //! crossing minimization: weighted median sweeps plus transposition (section 3).
 
-use super::Ctx;
+use super::{Ctx, attr_f64};
 use crate::graph::{EdgeId, NodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub struct LNode {
 pub struct LEdge {
     pub tail: usize,
     pub head: usize,
+    pub weight: f64,
     /// Number of original edges this layered edge stands for.
     pub count: usize,
 }
@@ -131,6 +132,13 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             }
             continue;
         }
+        let weight = attr_f64(e.attrs.get("weight")).unwrap_or(1.0).max(0.0);
+        let group = |n: NodeId| g.nodes[n].attrs.get("group").filter(|s| !s.is_empty());
+        let weight = if group(t).is_some() && group(t) == group(h) {
+            weight * 100.0
+        } else {
+            weight
+        };
         if ranks[t] == ranks[h] {
             let key = (t.min(h), t.max(h));
             match flat_index.get(&key) {
@@ -155,6 +163,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
                 let (a, b) = (lg.chains[c].nodes[k], lg.chains[c].nodes[k + 1]);
                 if let Some(&le) = lg.out[a].iter().find(|&&le| lg.edges[le].head == b) {
                     lg.edges[le].count += 1;
+                    lg.edges[le].weight += weight;
                 }
             }
             continue;
@@ -181,6 +190,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             lg.add_edge(LEdge {
                 tail: nodes[k],
                 head: nodes[k + 1],
+                weight,
                 count: 1,
             });
         }
