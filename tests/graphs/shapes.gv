@@ -1,0 +1,19 @@
+digraph shapes {
+  node [style=filled fillcolor=lightyellow];
+  box; ellipse [shape=ellipse]; circle [shape=circle]; doublecircle [shape=doublecircle];
+  diamond [shape=diamond]; triangle [shape=triangle]; invtriangle [shape=invtriangle];
+  hexagon [shape=hexagon]; octagon [shape=octagon]; pentagon [shape=pentagon];
+  trapezium [shape=trapezium]; parallelogram [shape=parallelogram]; house [shape=house];
+  cylinder [shape=cylinder]; note [shape=note]; tab [shape=tab]; folder [shape=folder];
+  box3d [shape=box3d]; component [shape=component]; Msquare [shape=Msquare];
+  Mdiamond [shape=Mdiamond]; Mcircle [shape=Mcircle]; plaintext [shape=plaintext];
+  point [shape=point]; underline [shape=underline]; star [shape=star];
+  doubleoctagon [shape=doubleoctagon]; square [shape=square]; egg [shape=egg];
+  box -> ellipse -> circle -> doublecircle;
+  diamond -> triangle -> invtriangle -> hexagon;
+  octagon -> pentagon -> trapezium -> parallelogram;
+  house -> cylinder -> note -> tab;
+  folder -> box3d -> component -> Msquare;
+  Mdiamond -> Mcircle -> plaintext -> point;
+  underline -> star -> doubleoctagon -> square -> egg;
+}

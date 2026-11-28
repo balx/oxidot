@@ -5,7 +5,39 @@
 Graphviz is a C codebase with a stack of native libraries (cairo, pango,
 expat, gd, ...): painful to install in CI images, impossible to embed in a
 browser, and slow on big graphs. oxidot reimplements the `dot` engine in
-safe Rust with **zero dependencies** (not even dev-dependencies).
+safe Rust with **zero dependencies** (not even dev-dependencies): its own DOT
+parser, layered layout, embedded font metrics and SVG writer.
+
+```sh
+oxidot -Tsvg graph.gv -o graph.svg      # drop-in for the common dot invocation
+```
+
+## Usage
+
+```sh
+oxidot -Tsvg in.gv -o out.svg        # file to file
+cat in.gv | oxidot > out.svg         # stdin to stdout
+oxidot -O a.gv b.gv                  # writes a.gv.svg, b.gv.svg
+oxidot -Tjson in.gv                  # positions as JSON (points, y down)
+oxidot -Tplain in.gv                 # Graphviz "plain" text format
+oxidot -Grankdir=LR -Nshape=box in.gv
+```
+
+Accepted flags: `-T{svg,json,plain}`, `-o FILE`, `-O`, `-Kdot` (other engines
+warn and fall back to dot), `-Gname=value`, `-Nname=value`, `-Ename=value`,
+`-q` (no warnings), `-V`. Several input files and several graphs per file are
+rendered in order. Malformed input fails with a position:
+
+```text
+$ printf 'digraph {\n  a -> ;\n}' | oxidot
+Error: <stdin>:2:8: syntax error: expected an identifier, found ';'
+```
+
+Unknown shapes, colors or engines produce `Warning:` lines on stderr (like dot)
+and rendering continues.
+
+PNG, PDF and other raster/vector formats are out of scope for a zero-dependency
+build: render the SVG with any SVG tool (`rsvg-convert`, a browser, resvg).
 
 ## Development
 

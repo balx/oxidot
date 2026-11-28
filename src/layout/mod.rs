@@ -1,0 +1,285 @@
+//! The `dot` layered layout: rank assignment, crossing minimization, coordinate
+//! assignment and spline routing (Gansner, Koutsofios, North, Vo 1993).
+
+mod order;
+mod position;
+mod rank;
+mod splines;
+
+use crate::graph::{Graph, html_value};
+use crate::label::{Subst, TextLabel};
+use crate::shapes::{Kind, Shape};
+use crate::text::Font;
+
+/// A point in points (1/72 inch), y pointing down.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point {
+    pub fn new(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+}
+
+/// A node label's content.
+#[derive(Clone, Debug)]
+pub enum Label {
+    Text(TextLabel),
+}
+
+impl Label {
+    /// Size of the label content (without node margins).
+    pub fn size(&self) -> (f64, f64) {
+        match self {
+            Label::Text(t) => (t.width, t.height),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeLayout {
+    /// Center.
+    pub pos: Point,
+    pub width: f64,
+    pub height: f64,
+    pub shape: Shape,
+    /// The node label, centered at `pos` (records are laid out to fill the node).
+    pub label: Label,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arrow {
+    /// Where the arrow meets the spline.
+    pub base: Point,
+    /// The arrow tip, at the node boundary.
+    pub tip: Point,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EdgeLayout {
+    /// Piecewise cubic Bezier: `1 + 3k` points. Empty if the edge is not drawn.
+    pub points: Vec<Point>,
+    /// Arrow at the head end (`dir=forward/both`).
+    pub head_arrow: Option<Arrow>,
+    /// Arrow at the tail end (`dir=back/both`).
+    pub tail_arrow: Option<Arrow>,
+}
+
+/// The result of laying out a graph. Coordinates are in points with the origin at
+/// the top-left of the drawing and y pointing down; `width`/`height` exclude `pad`.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub width: f64,
+    pub height: f64,
+    /// Indexed by `NodeId`.
+    pub nodes: Vec<NodeLayout>,
+    /// Indexed by `EdgeId`.
+    pub edges: Vec<EdgeLayout>,
+    /// Warnings such as unknown attributes values.
+    pub warnings: Vec<String>,
+}
+
+pub(crate) fn attr_f64(v: Option<&str>) -> Option<f64> {
+    v.and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|x| x.is_finite())
+}
+
+pub(crate) fn attr_bool(v: Option<&str>) -> Option<bool> {
+    v.map(|s| {
+        let s = s.trim().to_ascii_lowercase();
+        s == "true" || s == "yes" || s.parse::<i64>().is_ok_and(|n| n != 0)
+    })
+}
+
+/// Settings read from graph attributes.
+pub(crate) struct Settings {
+    pub nodesep: f64,
+    pub ranksep: f64,
+}
+
+/// Information about one real node used during layout.
+pub(crate) struct NodeInfo {
+    pub shape: Shape,
+    pub label: Label,
+    pub width: f64,
+    pub height: f64,
+    /// Extra width on the right for self loops.
+    pub loop_width: f64,
+}
+
+pub(crate) struct Ctx<'a> {
+    pub g: &'a Graph,
+    pub s: Settings,
+    pub nodes: Vec<NodeInfo>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) fn node_font(attrs: &crate::graph::Attrs) -> Font {
+    Font::new(
+        attrs.get("fontname").unwrap_or("Times-Roman"),
+        attr_f64(attrs.get("fontsize")).unwrap_or(14.0).max(1.0),
+    )
+}
+
+/// Builds a label from an attribute value. HTML-like values (`<...>`) are shown
+/// as their markup text for now.
+pub(crate) fn make_label(raw: &str, font: Font, subst: &Subst) -> Label {
+    let raw = html_value(raw).unwrap_or(raw);
+    Label::Text(TextLabel::new(raw, font, subst))
+}
+
+fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
+    let mut out = Vec::with_capacity(g.nodes.len());
+    for node in &g.nodes {
+        let a = &node.attrs;
+        let shape_name = a.get("shape").unwrap_or("ellipse");
+        let mut shape = Shape::from_name(shape_name).unwrap_or_else(|| {
+            warnings.push(format!("Warning: using box for unknown shape {shape_name}"));
+            Shape::from_name("box").expect("box")
+        });
+        if shape.kind == Kind::Polygon && shape_name.eq_ignore_ascii_case("polygon") {
+            shape.sides = attr_f64(a.get("sides"))
+                .map(|x| x as usize)
+                .unwrap_or(4)
+                .max(3);
+            shape.skew = attr_f64(a.get("skew")).unwrap_or(0.0);
+            shape.distortion = attr_f64(a.get("distortion")).unwrap_or(0.0);
+        }
+        if let Some(o) = attr_f64(a.get("orientation")) {
+            shape.orientation += o;
+        }
+        if attr_bool(a.get("regular")) == Some(true) {
+            shape.regular = true;
+        }
+        if let Some(p) = attr_f64(a.get("peripheries")) {
+            shape.peripheries = p.max(0.0) as usize;
+        }
+        let font = node_font(a);
+        let subst = Subst {
+            node: &node.name,
+            graph: &g.name,
+            ..Default::default()
+        };
+        let raw = a.get("label").unwrap_or("\\N");
+        let label = make_label(raw, font, &subst);
+        // Margins around the label (inches -> points, both sides).
+        let (mx, my) = match a.get("margin") {
+            Some(m) => {
+                let parts: Vec<f64> = m.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                match parts.as_slice() {
+                    [x] => (*x * 72.0, *x * 72.0),
+                    [x, y, ..] => (*x * 72.0, *y * 72.0),
+                    _ => (8.0, 4.0),
+                }
+            }
+            None if shape.no_margin => (0.0, 0.0),
+            None => (8.0, 4.0),
+        };
+        let (lw, lh) = label.size();
+        let (lw, lh) = (lw + 2.0 * mx, lh + 2.0 * my);
+        let fixed = matches!(a.get("fixedsize"), Some(v) if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("shape"));
+        let wattr = attr_f64(a.get("width")).map(|w| w * 72.0);
+        let hattr = attr_f64(a.get("height")).map(|h| h * 72.0);
+        let min = match shape.kind {
+            Kind::Plain if shape.no_margin => (wattr.unwrap_or(0.0), hattr.unwrap_or(0.0)),
+            Kind::Point => (wattr.unwrap_or(0.0).min(hattr.unwrap_or(f64::MAX)), 0.0),
+            // Regular shapes default to the smaller of the default width and height.
+            _ if shape.regular => {
+                let d = match (wattr, hattr) {
+                    (Some(w), Some(h)) => w.min(h),
+                    (Some(w), None) => w,
+                    (None, Some(h)) => h,
+                    (None, None) => 36.0,
+                };
+                (d, d)
+            }
+            _ => (wattr.unwrap_or(54.0), hattr.unwrap_or(36.0)),
+        };
+        let min = if shape.kind == Kind::Point {
+            let d = match (wattr, hattr) {
+                (Some(w), Some(h)) => w.min(h),
+                (Some(w), None) => w,
+                (None, Some(h)) => h,
+                (None, None) => 3.6,
+            };
+            (d, d)
+        } else {
+            min
+        };
+        let (w, h) = shape.size((lw, lh), min, fixed);
+        let (w, h) = if shape.kind == Kind::Point {
+            let extra = 2.0 * crate::shapes::GAP * shape.peripheries.saturating_sub(1) as f64;
+            (min.0 + extra, min.1 + extra)
+        } else {
+            (w, h)
+        };
+        let w = if shape.kind == Kind::Polygon && (shape.distortion != 0.0 || shape.skew != 0.0) {
+            let inner = w - 2.0 * crate::shapes::GAP * shape.peripheries.saturating_sub(1) as f64;
+            shape.poly_w = inner;
+            let pts = crate::shapes::polygon_points(&shape, inner, h);
+            let mx = pts.iter().map(|p| p.0.abs()).fold(0.0, f64::max);
+            w - inner + 2.0 * mx
+        } else {
+            w
+        };
+        // Rotated distorted polygons can also be taller than requested.
+        let h = if shape.kind == Kind::Polygon && (shape.distortion != 0.0 || shape.skew != 0.0) {
+            let inner_w = w - 2.0 * crate::shapes::GAP * shape.peripheries.saturating_sub(1) as f64;
+            let inner_h = h - 2.0 * crate::shapes::GAP * shape.peripheries.saturating_sub(1) as f64;
+            shape.poly_h = inner_h;
+            let pts = crate::shapes::polygon_points(&shape, inner_w, inner_h);
+            let my = pts.iter().map(|p| p.1.abs()).fold(0.0, f64::max);
+            h - inner_h + (2.0 * my).max(inner_h)
+        } else {
+            h
+        };
+        out.push(NodeInfo {
+            shape,
+            label,
+            width: w,
+            height: h,
+            loop_width: 0.0,
+        });
+    }
+    out
+}
+
+fn settings(g: &Graph) -> Settings {
+    let a = &g.attrs;
+    let ranksep = a
+        .get("ranksep")
+        .and_then(|v| {
+            v.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .find(|p| !p.is_empty())
+        })
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|x| (x * 72.0).max(0.02 * 72.0))
+        .unwrap_or(36.0);
+    Settings {
+        nodesep: attr_f64(a.get("nodesep"))
+            .map(|x| (x * 72.0).max(0.02 * 72.0))
+            .unwrap_or(18.0),
+        ranksep,
+    }
+}
+
+/// Lays out a graph with the dot algorithm.
+pub fn layout(g: &Graph) -> Layout {
+    let mut warnings = Vec::new();
+    let s = settings(g);
+    let nodes = prepare_nodes(g, &mut warnings);
+    let mut ctx = Ctx {
+        g,
+        s,
+        nodes,
+        warnings,
+    };
+    let ranks = rank::rank(&ctx);
+    let mut lg = order::build(&mut ctx, &ranks);
+    order::init_order(&mut lg);
+    position::position(&ctx, &mut lg);
+    splines::finish(ctx, lg)
+}

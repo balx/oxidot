@@ -7,8 +7,21 @@ mod color_table;
 mod font_metrics;
 pub mod graph;
 pub mod label;
+pub mod layout;
+pub mod output;
 pub mod parse;
+pub mod shapes;
+pub mod svg;
 pub mod text;
 
 pub use graph::{Attrs, EdgeId, Graph, NodeId, SubgraphId};
+pub use layout::{Layout, layout};
 pub use parse::{ParseError, parse, parse_all};
+
+/// Parses DOT source and renders the first graph to SVG.
+pub fn render_svg(src: &str) -> Result<String, ParseError> {
+    let g = parse(src)?;
+    let lay = layout(&g);
+    let mut warnings = lay.warnings.clone();
+    Ok(svg::render(&g, &lay, &mut warnings))
+}

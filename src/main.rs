@@ -1,13 +1,11 @@
-//! `oxidot`: a command-line replacement for Graphviz `dot`. There is no layout
-//! yet, so the only output format is `canon`: the parsed graph written back as
-//! DOT, with every default applied to the elements it reaches.
+//! `oxidot`: a command-line replacement for Graphviz `dot` (dot layout, SVG/JSON/plain output).
 
-use oxidot::{Graph, parse_all};
+use oxidot::{Graph, layout, output, parse_all, svg};
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 const HELP: &str = "Usage: oxidot [-Tformat] [-Kdot] [-o outfile | -O] [-Gname=value] [-Nname=value] [-Ename=value] [-q] [-V] [files]
-Formats: canon (default). Reads stdin when no files are given.";
+Formats: svg (default), json, plain. Reads stdin when no files are given.";
 
 struct Opts {
     format: String,
@@ -29,7 +27,7 @@ fn kv(s: &str) -> (String, String) {
 
 fn parse_args() -> Result<Opts, String> {
     let mut o = Opts {
-        format: "canon".into(),
+        format: "svg".into(),
         out: None,
         auto_out: false,
         quiet: false,
@@ -47,7 +45,8 @@ fn parse_args() -> Result<Opts, String> {
         let (flag, rest) = a.split_at(2.min(a.len()));
         match flag {
             "-T" => {
-                o.format = rest.to_string();
+                // "svg:cairo" style variants select the same writer.
+                o.format = rest.split(':').next().unwrap_or("svg").to_string();
             }
             "-K" => {
                 if rest != "dot" {
@@ -85,17 +84,16 @@ fn parse_args() -> Result<Opts, String> {
             _ => eprintln!("Warning: ignoring unsupported option {a}"),
         }
     }
-    if !matches!(o.format.as_str(), "canon" | "dot" | "gv") {
+    if !matches!(o.format.as_str(), "svg" | "json" | "plain" | "plain-ext") {
         return Err(format!(
-            "Format: \"{}\" not recognized. Use one of: canon",
+            "Format: \"{}\" not recognized. Use one of: svg json plain",
             o.format
         ));
     }
     Ok(o)
 }
 
-/// Applies the command-line defaults (`-G`, `-N`, `-E`) and writes the graph back.
-fn render(g: &mut Graph, o: &Opts) -> String {
+fn render(g: &mut Graph, o: &Opts, warnings: &mut Vec<String>) -> String {
     for (k, v) in &o.gattrs {
         g.attrs.set(k, v);
     }
@@ -113,7 +111,20 @@ fn render(g: &mut Graph, o: &Opts) -> String {
             }
         }
     }
-    g.to_dot()
+    if let Some(l) = g.attrs.get("layout")
+        && l != "dot"
+    {
+        warnings.push(format!(
+            "Warning: layout engine '{l}' is not supported; using dot"
+        ));
+    }
+    let lay = layout(g);
+    warnings.extend(lay.warnings.iter().cloned());
+    match o.format.as_str() {
+        "json" => output::json(g, &lay),
+        "plain" | "plain-ext" => output::plain(g, &lay),
+        _ => svg::render(g, &lay, warnings),
+    }
 }
 
 fn main() -> ExitCode {
@@ -159,7 +170,16 @@ fn main() -> ExitCode {
         };
         let mut file_out = String::new();
         for mut g in graphs {
-            file_out.push_str(&render(&mut g, &o));
+            let mut warnings = Vec::new();
+            file_out.push_str(&render(&mut g, &o, &mut warnings));
+            if !o.quiet {
+                let mut seen = std::collections::HashSet::new();
+                for w in warnings {
+                    if seen.insert(w.clone()) {
+                        eprintln!("{w}");
+                    }
+                }
+            }
         }
         if o.auto_out {
             let base = if file == "-" {

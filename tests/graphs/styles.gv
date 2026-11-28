@@ -1,0 +1,21 @@
+digraph styles {
+  node [shape=box];
+  a [style=filled fillcolor="#ffcc00" color=red penwidth=2 label="filled\npenwidth=2"];
+  b [style="rounded,filled" fillcolor=lightblue label="rounded"];
+  c [style=dashed label="dashed"];
+  d [style=dotted label="dotted"];
+  e [style=bold label="bold"];
+  f [style=filled fillcolor="red:blue" label="gradient" fontcolor=white];
+  g [fontname="Courier" fontsize=18 label="Courier 18"];
+  h [fontname="Helvetica-Bold" label="Helvetica Bold"];
+  i [style=diagonals label="diagonals"];
+  a -> b [color=red label="red"];
+  a -> c [style=dashed arrowhead=empty];
+  b -> d [style=dotted arrowhead=diamond];
+  c -> e [penwidth=3 arrowhead=vee];
+  d -> f [dir=both arrowtail=dot arrowhead=odot];
+  e -> g [arrowhead=tee];
+  f -> h [arrowhead=box color="blue:green"];
+  g -> i [arrowhead=crow];
+  h -> i [arrowhead=inv];
+}
