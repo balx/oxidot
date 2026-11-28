@@ -159,10 +159,10 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
                 let i = if pass % 2 == 0 { k } else { len - 1 - k };
                 let v = lg.ranks[r][i];
                 // Real nodes keep the network simplex balance; virtual nodes (edge
-                // bends) are centered between their neighbors.
+                // bends and labels) are centered between their neighbors.
                 // Sources and sinks (all edges on one side) are centered too.
                 let one_sided = lg.inn[v].is_empty() || lg.out[v].is_empty();
-                if lg.nodes[v].kind != LKind::Virtual && !one_sided {
+                if !matches!(lg.nodes[v].kind, LKind::Virtual | LKind::Label) && !one_sided {
                     continue;
                 }
                 // Targets: neighbor x, weighted.
@@ -267,7 +267,11 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
 /// as tall as its tallest node, and ranks are `ranksep` apart.
 fn ycoords(ctx: &Ctx, lg: &mut LGraph) {
     let nr = lg.ranks.len();
-    let ranksep = ctx.s.ranksep;
+    let ranksep = if ctx.has_edge_labels {
+        ctx.s.ranksep / 2.0
+    } else {
+        ctx.s.ranksep
+    };
     let mut above = vec![0.0f64; nr];
     let mut below = vec![0.0f64; nr];
     for v in 0..lg.nodes.len() {

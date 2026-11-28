@@ -1,0 +1,11 @@
+graph labels {
+  label="Graph label\nsecond line"; labelloc=t; fontsize=20;
+  a -- b [label="edge label"];
+  a -- c [label="multi\nline\llabel\r"];
+  b -- d -- e;
+  c -- e [xlabel="x"];
+  d [label="left\lright\rcenter" shape=box width=2];
+  e [xlabel="xlabel"];
+  a -- b;
+  a -- b;
+}

@@ -68,6 +68,16 @@ pub fn plain(g: &Graph, lay: &Layout) -> String {
         for p in &pts {
             write!(out, " {} {}", inch(p.x), y(p.y)).ok();
         }
+        if let Some(l) = &el.label {
+            write!(
+                out,
+                " {} {} {}",
+                q(&label_text(&l.label)),
+                inch(l.pos.x),
+                y(l.pos.y)
+            )
+            .ok();
+        }
         writeln!(
             out,
             " {} {}",
@@ -153,6 +163,17 @@ pub fn json(g: &Graph, lay: &Layout) -> String {
                 num(a.base.y),
                 num(a.tip.x),
                 num(a.tip.y)
+            )
+            .ok();
+        }
+        if let Some(l) = &el.label {
+            write!(
+                out,
+                ", \"label\": {{\"x\": {}, \"y\": {}, \"width\": {}, \"height\": {}}}",
+                num(l.pos.x),
+                num(l.pos.y),
+                num(l.width),
+                num(l.height)
             )
             .ok();
         }

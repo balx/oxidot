@@ -25,7 +25,7 @@ impl Point {
     }
 }
 
-/// A node label's content.
+/// A node or edge label's content.
 #[derive(Clone, Debug)]
 pub enum Label {
     Text(TextLabel),
@@ -40,6 +40,16 @@ impl Label {
     }
 }
 
+/// A placed label.
+#[derive(Clone, Debug)]
+pub struct LabelLayout {
+    pub label: Label,
+    /// Center of the label.
+    pub pos: Point,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeLayout {
     /// Center.
@@ -49,6 +59,7 @@ pub struct NodeLayout {
     pub shape: Shape,
     /// The node label, centered at `pos` (records are laid out to fill the node).
     pub label: Label,
+    pub xlabel: Option<LabelLayout>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +78,10 @@ pub struct EdgeLayout {
     pub head_arrow: Option<Arrow>,
     /// Arrow at the tail end (`dir=back/both`).
     pub tail_arrow: Option<Arrow>,
+    pub label: Option<LabelLayout>,
+    pub head_label: Option<LabelLayout>,
+    pub tail_label: Option<LabelLayout>,
+    pub xlabel: Option<LabelLayout>,
 }
 
 /// The result of laying out a graph. Coordinates are in points with the origin at
@@ -79,6 +94,7 @@ pub struct Layout {
     pub nodes: Vec<NodeLayout>,
     /// Indexed by `EdgeId`.
     pub edges: Vec<EdgeLayout>,
+    pub label: Option<LabelLayout>,
     /// Warnings such as unknown attributes values.
     pub warnings: Vec<String>,
 }
@@ -142,6 +158,8 @@ pub(crate) struct Ctx<'a> {
     pub s: Settings,
     pub nodes: Vec<NodeInfo>,
     pub warnings: Vec<String>,
+    /// Whether ranks are doubled because some edge has a label.
+    pub has_edge_labels: bool,
 }
 
 impl Ctx<'_> {
@@ -155,7 +173,7 @@ impl Ctx<'_> {
         }
     }
 
-    /// Side of the order axis where self loops go: +1 (right in
+    /// Side of the order axis where edge labels and self loops go: +1 (right in
     /// TB/BT) or -1 (which ends up above the edge in LR/RL, as in dot).
     pub fn side(&self) -> f64 {
         if self.s.rankdir.horizontal() {
@@ -337,11 +355,16 @@ pub fn layout(g: &Graph) -> Layout {
     let mut warnings = Vec::new();
     let s = settings(g);
     let nodes = prepare_nodes(g, &mut warnings);
+    let has_edge_labels = g
+        .edges
+        .iter()
+        .any(|e| e.attrs.get("label").is_some_and(|l| !l.is_empty()));
     let mut ctx = Ctx {
         g,
         s,
         nodes,
         warnings,
+        has_edge_labels,
     };
     let ranks = rank::rank(&ctx);
     let mut lg = order::build(&mut ctx, &ranks);

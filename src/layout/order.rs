@@ -1,4 +1,4 @@
-//! Layered graph construction (virtual nodes for long edges) and
+//! Layered graph construction (virtual nodes for long edges and edge labels) and
 //! crossing minimization: weighted median sweeps plus transposition (section 3).
 
 use super::{Ctx, attr_f64};
@@ -8,6 +8,7 @@ use crate::graph::{EdgeId, NodeId};
 pub enum LKind {
     Real(NodeId),
     Virtual,
+    Label,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,7 @@ pub struct Chain {
     pub nodes: Vec<usize>,
     /// True if the original edges point from the lower rank to the upper rank.
     pub reversed: bool,
+    pub label_node: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +117,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             y: 0.0,
         });
     }
+    let horizontal = ctx.s.rankdir.horizontal();
     let mut merge: std::collections::HashMap<(usize, usize), usize> =
         std::collections::HashMap::new();
     let mut loop_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -122,6 +125,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         std::collections::HashMap::new();
     for (ei, e) in g.edges.iter().enumerate() {
         let (t, h) = (e.tail, e.head);
+        let label = e.attrs.get("label").filter(|l| !l.is_empty());
         if t == h {
             match loop_index.get(&t) {
                 Some(&i) => lg.loops[i].1.push(ei),
@@ -156,8 +160,8 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         }
         let reversed = ranks[t] > ranks[h];
         let (up, low) = if reversed { (h, t) } else { (t, h) };
-        // Parallel edges between the same two nodes share one chain.
-        if let Some(&c) = merge.get(&(up, low)) {
+        let mergeable = label.is_none();
+        if mergeable && let Some(&c) = merge.get(&(up, low)) {
             lg.chains[c].edges.push(ei);
             for k in 0..lg.chains[c].nodes.len() - 1 {
                 let (a, b) = (lg.chains[c].nodes[k], lg.chains[c].nodes[k + 1]);
@@ -170,19 +174,43 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         }
         let chain_id = lg.chains.len();
         let (r0, r1) = (ranks[up] as usize, ranks[low] as usize);
+        let mid = (r0 + r1) / 2;
         let mut nodes = vec![up];
+        let mut label_node = None;
         for r in r0 + 1..r1 {
+            let is_label = label.is_some() && r == mid;
+            let (lw, rw, ht) = if is_label {
+                let font = super::node_font(&e.attrs);
+                let raw = label.unwrap_or("");
+                let l = super::make_label(raw, font, &Default::default());
+                let (w, h) = l.size();
+                let (across, along) = if horizontal { (h, w) } else { (w, h) };
+                if ctx.side() > 0.0 {
+                    (1.0, across + 2.0, along / 2.0)
+                } else {
+                    (across + 2.0, 1.0, along / 2.0)
+                }
+            } else {
+                (1.0, 1.0, 0.5)
+            };
             let v = lg.add_node(LNode {
-                kind: LKind::Virtual,
+                kind: if is_label {
+                    LKind::Label
+                } else {
+                    LKind::Virtual
+                },
                 rank: r,
-                lw: 1.0,
-                rw: 1.0,
-                ht_above: 0.5,
-                ht_below: 0.5,
+                lw,
+                rw,
+                ht_above: ht,
+                ht_below: ht,
                 order: 0,
                 x: 0.0,
                 y: 0.0,
             });
+            if is_label {
+                label_node = Some(v);
+            }
             nodes.push(v);
         }
         nodes.push(low);
@@ -194,16 +222,33 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
                 count: 1,
             });
         }
-        merge.insert((up, low), chain_id);
+        if mergeable {
+            merge.insert((up, low), chain_id);
+        }
         lg.chains.push(Chain {
             edges: vec![ei],
             nodes,
             reversed,
+            label_node,
         });
     }
     // Self loops widen their node on the right.
     for (n, edges) in &lg.loops {
-        let w = 18.0 * edges.len() as f64;
+        let mut extra = 0.0f64;
+        for &e in edges {
+            let a = &g.edges[e].attrs;
+            let lw = a
+                .get("label")
+                .filter(|l| !l.is_empty())
+                .map(|raw| {
+                    let l = super::make_label(raw, super::node_font(a), &Default::default());
+                    let (w, h) = l.size();
+                    if horizontal { h } else { w }
+                })
+                .unwrap_or(0.0);
+            extra = extra.max(lw);
+        }
+        let w = 18.0 * edges.len() as f64 + extra;
         if ctx.side() > 0.0 {
             lg.nodes[*n].rw += w;
         } else {

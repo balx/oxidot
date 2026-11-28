@@ -5,9 +5,11 @@
 
 use super::order::{LGraph, LKind};
 use super::{
-    Arrow, Ctx, EdgeLayout, Layout, NodeLayout, Point, RankDir, Splines, attr_bool, attr_f64,
+    Arrow, Ctx, EdgeLayout, Label, LabelLayout, Layout, NodeLayout, Point, RankDir, Splines,
+    attr_bool, attr_f64, make_label, node_font,
 };
-use crate::graph::{Attrs, NodeId};
+use crate::graph::{Attrs, EdgeId, NodeId};
+use crate::label::Subst;
 use crate::shapes::{self, Kind};
 
 type P = Point;
@@ -219,6 +221,22 @@ fn route(start: P, end: P, boxes: &[BoxR], splines: Splines) -> Vec<P> {
             out
         }
     }
+}
+
+/// x where a piecewise cubic (layout space) first reaches height `y`.
+fn curve_x_at(pts: &[P], y: f64) -> Option<f64> {
+    for seg in pts.windows(4).step_by(3) {
+        let mut prev = seg[0];
+        for k in 1..=32 {
+            let p = bez_point(seg, k as f64 / 32.0);
+            if (prev.y - y) * (p.y - y) <= 0.0 && (p.y - prev.y).abs() > 1e-9 {
+                let t = (y - prev.y) / (p.y - prev.y);
+                return Some(prev.x + (p.x - prev.x) * t);
+            }
+            prev = p;
+        }
+    }
+    None
 }
 
 /// Straight segments as degenerate cubics.
@@ -455,6 +473,47 @@ impl Orient {
     }
 }
 
+fn make_edge_label(ctx: &Ctx, e: EdgeId, key: &str, font_prefix: &str) -> Option<Label> {
+    let edge = &ctx.g.edges[e];
+    let a = &edge.attrs;
+    let raw = a.get(key).filter(|l| !l.is_empty())?;
+    let mut font = node_font(a);
+    if !font_prefix.is_empty() {
+        if let Some(f) = a.get(&format!("{font_prefix}fontname")) {
+            font = crate::text::Font::new(f, font.size);
+        }
+        if let Some(s) = attr_f64(a.get(&format!("{font_prefix}fontsize"))) {
+            font.size = s;
+        }
+    }
+    let tail = &ctx.g.nodes[edge.tail].name;
+    let head = &ctx.g.nodes[edge.head].name;
+    let ename = format!(
+        "{}{}{}",
+        tail,
+        if ctx.g.directed { "->" } else { "--" },
+        head
+    );
+    let subst = Subst {
+        node: "",
+        graph: &ctx.g.name,
+        edge: &ename,
+        tail,
+        head,
+    };
+    Some(make_label(raw, font, &subst))
+}
+
+fn label_at(label: Label, pos: P) -> LabelLayout {
+    let (w, h) = label.size();
+    LabelLayout {
+        label,
+        pos,
+        width: w,
+        height: h,
+    }
+}
+
 pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let orient = Orient(ctx.s.rankdir);
     let g = ctx.g;
@@ -529,6 +588,13 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             if k + 1 < chain.nodes.len() {
                 let vn = &lg.nodes[v];
                 let (mut x0, mut x1) = (bound(v, true), bound(v, false));
+                if vn.kind == LKind::Label {
+                    if ctx.side() > 0.0 {
+                        x1 = vn.x + 1.0;
+                    } else {
+                        x0 = vn.x - 1.0;
+                    }
+                }
                 if x0 > vn.x - 1.0 {
                     x0 = vn.x - 1.0;
                 }
@@ -571,8 +637,26 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             if chain.reversed {
                 pts.reverse();
             }
+            let label = chain.label_node.and_then(|ln| {
+                let vn = &lg.nodes[ln];
+                make_edge_label(&ctx, e, "label", "").map(|l| {
+                    let (lw, lh) = l.size();
+                    let across = if ctx.s.rankdir.horizontal() { lh } else { lw };
+                    // Hug the edge where it actually crosses the label's rank: the
+                    // spline may pass beside the reserved spot, never beyond it.
+                    let ex = curve_x_at(&base, vn.y).unwrap_or(vn.x);
+                    let anchor = if ctx.side() > 0.0 {
+                        ex.min(vn.x)
+                    } else {
+                        ex.max(vn.x)
+                    };
+                    let c = orient.map(P::new(anchor + ctx.side() * (2.0 + across / 2.0), vn.y));
+                    label_at(l, c)
+                })
+            });
             edges[e] = EdgeLayout {
                 points: pts,
+                label,
                 ..Default::default()
             };
         }
@@ -590,20 +674,30 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             let (s, d) = (&lg.nodes[ed.tail], &lg.nodes[ed.head]);
             let a = P::new(s.x, s.y);
             let b = P::new(d.x, d.y);
-            let mut pts = if adjacent && i == 0 {
-                line_bezier(&[a, b])
+            let label = make_edge_label(&ctx, e, "label", "");
+            let mut pts;
+            let lab_pos;
+            if adjacent && i == 0 {
+                pts = line_bezier(&[a, b]);
+                lab_pos = P::new((a.x + b.x) / 2.0, a.y - above[rank] - 2.0);
             } else {
-                // Arc above the rank, higher for each further edge.
                 let lvl = if adjacent { i } else { i + 1 } as f64;
                 let top = ry[rank] - above[rank] - 6.0 - 14.0 * (lvl - 1.0);
                 let lift = (ry[rank] - top) * 4.0 / 3.0;
-                vec![a, P::new(a.x, a.y - lift), P::new(b.x, b.y - lift), b]
-            };
+                pts = vec![a, P::new(a.x, a.y - lift), P::new(b.x, b.y - lift), b];
+                lab_pos = P::new((a.x + b.x) / 2.0, top - 2.0);
+            }
+            let label = label.map(|l| {
+                let (lw, lh) = l.size();
+                let along = if ctx.s.rankdir.horizontal() { lw } else { lh };
+                label_at(l, orient.map(P::new(lab_pos.x, lab_pos.y - along / 2.0)))
+            });
             if ctx.s.splines == Splines::None {
                 pts.clear();
             }
             edges[e] = EdgeLayout {
                 points: pts.into_iter().map(|p| orient.map(p)).collect(),
+                label,
                 ..Default::default()
             };
         }
@@ -612,6 +706,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     // Self loops on the right side of the node (layout orientation).
     for (n, list) in &lg.loops {
         let nd = &lg.nodes[*n];
+        let info = &ctx.nodes[*n];
         let (w, h) = ctx.layout_size(*n);
         let sd = ctx.side();
         // Build the loop on the +x side, then mirror for the other side.
@@ -631,12 +726,19 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 (nd.x + w / 2.0 * 0.6, nd.y + dy),
             ];
             let pts_l: Vec<P> = raw.iter().map(|&(x, y)| P::new(mx(x), y)).collect();
+            let label = make_edge_label(&ctx, e, "label", "").map(|l| {
+                let (lw, lh) = l.size();
+                let across = if ctx.s.rankdir.horizontal() { lh } else { lw };
+                label_at(l, orient.map(P::new(mx(ext + across / 2.0), nd.y)))
+            });
+            let _ = info;
             edges[e] = EdgeLayout {
                 points: if ctx.s.splines == Splines::None {
                     Vec::new()
                 } else {
                     pts_l.into_iter().map(|p| orient.map(p)).collect()
                 },
+                label,
                 ..Default::default()
             };
         }
@@ -647,7 +749,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         .map(|n| orient.map(P::new(lg.nodes[n].x, lg.nodes[n].y)))
         .collect();
 
-    // Clip and arrowheads.
+    // Clip, arrowheads, head/tail labels.
     for (e, el) in edges.iter_mut().enumerate() {
         if el.points.len() < 4 {
             continue;
@@ -694,6 +796,39 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             });
             el.points.reverse();
         }
+        // Head/tail labels near the endpoints.
+        let angle = attr_f64(ed.attrs.get("labelangle"))
+            .unwrap_or(-25.0)
+            .to_radians();
+        let ldist = attr_f64(ed.attrs.get("labeldistance")).unwrap_or(1.0) * 10.0;
+        let place = |at: P, toward: P, l: Label| -> LabelLayout {
+            let d = norm(sub(toward, at));
+            // Rotate counterclockwise (in y-up terms) by `angle`.
+            let (sn, cs) = (angle.sin(), angle.cos());
+            let r = P::new(d.x * cs + d.y * sn, -d.x * sn + d.y * cs);
+            let (w, h) = l.size();
+            let p = add(at, mul(r, ldist + (w.max(h)) / 2.0));
+            label_at(l, p)
+        };
+        if let Some(l) = make_edge_label(&ctx, e, "headlabel", "label") {
+            let n = el.points.len();
+            let at = el.head_arrow.map(|a| a.tip).unwrap_or(el.points[n - 1]);
+            el.head_label = Some(place(at, el.points[n - 2], l));
+        }
+        if let Some(l) = make_edge_label(&ctx, e, "taillabel", "label") {
+            let at = el.tail_arrow.map(|a| a.tip).unwrap_or(el.points[0]);
+            el.tail_label = Some(place(at, el.points[1], l));
+        }
+        if let Some(l) = make_edge_label(&ctx, e, "xlabel", "") {
+            let n = el.points.len();
+            let seg = (n - 1) / 3 / 2;
+            let m = bez_point(
+                &el.points[3 * seg..3 * seg + 4],
+                if (n - 1) / 3 % 2 == 1 { 0.5 } else { 0.0 },
+            );
+            let (w, h) = l.size();
+            el.xlabel = Some(label_at(l, P::new(m.x - w / 2.0 - 2.0, m.y - h / 2.0)));
+        }
     }
 
     // Nodes.
@@ -701,13 +836,77 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     let loop_widths = ctx_loop_widths(&lg, &ctx);
     let infos = std::mem::take(&mut ctx.nodes);
     for (n, info) in infos.into_iter().enumerate() {
+        let a = &g.nodes[n].attrs;
+        let xlabel = a.get("xlabel").filter(|l| !l.is_empty()).map(|raw| {
+            let subst = Subst {
+                node: &g.nodes[n].name,
+                graph: &g.name,
+                ..Default::default()
+            };
+            let l = make_label(raw, node_font(a), &subst);
+            let (w, h) = l.size();
+            let p = real_pos[n];
+            label_at(
+                l,
+                P::new(
+                    p.x - info.width / 2.0 - w / 2.0,
+                    p.y - info.height / 2.0 - h / 2.0,
+                ),
+            )
+        });
         nodes.push(NodeLayout {
             pos: real_pos[n],
             width: info.width,
             height: info.height,
             shape: info.shape,
             label: info.label,
+            xlabel,
         });
+    }
+
+    // Move node xlabels off other nodes: try the corners around the node.
+    let rects: Vec<(f64, f64, f64, f64)> = nodes
+        .iter()
+        .map(|n| {
+            (
+                n.pos.x - n.width / 2.0,
+                n.pos.y - n.height / 2.0,
+                n.pos.x + n.width / 2.0,
+                n.pos.y + n.height / 2.0,
+            )
+        })
+        .collect();
+    let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        let Some(xl) = &mut n.xlabel else { continue };
+        let (w, h) = (xl.width, xl.height);
+        let (hw, hh) = (n.width / 2.0, n.height / 2.0);
+        let p = n.pos;
+        let cands = [
+            P::new(p.x - hw - w / 2.0, p.y - hh - h / 2.0),
+            P::new(p.x + hw + w / 2.0, p.y - hh - h / 2.0),
+            P::new(p.x - hw - w / 2.0, p.y + hh + h / 2.0),
+            P::new(p.x + hw + w / 2.0, p.y + hh + h / 2.0),
+            P::new(p.x - hw - w / 2.0, p.y),
+            P::new(p.x + hw + w / 2.0, p.y),
+        ];
+        let hits = |c: P| {
+            let r = (c.x - w / 2.0, c.y - h / 2.0, c.x + w / 2.0, c.y + h / 2.0);
+            rects
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, r)| r)
+                .chain(placed.iter())
+                .any(|o| r.0 < o.2 && o.0 < r.2 && r.1 < o.3 && o.1 < r.3)
+        };
+        let c = cands
+            .iter()
+            .copied()
+            .find(|&c| !hits(c))
+            .unwrap_or(cands[0]);
+        xl.pos = c;
+        placed.push((c.x - w / 2.0, c.y - h / 2.0, c.x + w / 2.0, c.y + h / 2.0));
     }
 
     // Bounding box.
@@ -739,9 +938,58 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
         for a in [e.head_arrow, e.tail_arrow].into_iter().flatten() {
             grow(a.tip.x, a.tip.y);
         }
+        for l in [&e.label, &e.head_label, &e.tail_label, &e.xlabel]
+            .into_iter()
+            .flatten()
+        {
+            grow(l.pos.x - l.width / 2.0, l.pos.y - l.height / 2.0);
+            grow(l.pos.x + l.width / 2.0, l.pos.y + l.height / 2.0);
+        }
+    }
+    for n in &nodes {
+        if let Some(l) = &n.xlabel {
+            grow(l.pos.x - l.width / 2.0, l.pos.y - l.height / 2.0);
+            grow(l.pos.x + l.width / 2.0, l.pos.y + l.height / 2.0);
+        }
     }
     if x0 > x1 {
         (x0, y0, x1, y1) = (0.0, 0.0, 0.0, 0.0);
+    }
+    // Graph label.
+    let ga = &g.attrs;
+    let mut glabel = ga.get("label").filter(|l| !l.is_empty()).map(|raw| {
+        let subst = Subst {
+            graph: &g.name,
+            ..Default::default()
+        };
+        make_label(raw, node_font(ga), &subst)
+    });
+    let mut label_layout = None;
+    if let Some(l) = glabel.take() {
+        let (w, h) = l.size();
+        let top = ga.get("labelloc").is_some_and(|v| v.starts_with('t'));
+        let need = w + 16.0;
+        if x1 - x0 < need {
+            let gr = (need - (x1 - x0)) / 2.0;
+            x0 -= gr;
+            x1 += gr;
+        }
+        let y = if top {
+            y0 -= h + 8.0;
+            y0 + (h + 8.0) / 2.0
+        } else {
+            y1 += h + 8.0;
+            y1 - (h + 8.0) / 2.0
+        };
+        let just = ga.get("labeljust").unwrap_or("c");
+        let x = if just.starts_with('l') {
+            x0 + 8.0 + w / 2.0
+        } else if just.starts_with('r') {
+            x1 - 8.0 - w / 2.0
+        } else {
+            (x0 + x1) / 2.0
+        };
+        label_layout = Some(label_at(l, P::new(x, y)));
     }
     // Translate so the bounding box starts at the origin.
     let shift = |p: &mut P| {
@@ -750,6 +998,9 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     };
     for n in &mut nodes {
         shift(&mut n.pos);
+        if let Some(l) = &mut n.xlabel {
+            shift(&mut l.pos);
+        }
     }
     for e in &mut edges {
         for p in &mut e.points {
@@ -759,12 +1010,27 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
             shift(&mut a.base);
             shift(&mut a.tip);
         }
+        for l in [
+            &mut e.label,
+            &mut e.head_label,
+            &mut e.tail_label,
+            &mut e.xlabel,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            shift(&mut l.pos);
+        }
+    }
+    if let Some(l) = &mut label_layout {
+        shift(&mut l.pos);
     }
     Layout {
         width: x1 - x0,
         height: y1 - y0,
         nodes,
         edges,
+        label: label_layout,
         warnings: ctx.warnings,
     }
 }

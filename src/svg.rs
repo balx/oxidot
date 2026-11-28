@@ -3,7 +3,7 @@
 use crate::color::{self, SvgColor};
 use crate::graph::{Attrs, Graph};
 use crate::label::{Just, TextLabel};
-use crate::layout::{Arrow, Label, Layout, Point, attr_f64};
+use crate::layout::{Arrow, Label, LabelLayout, Layout, Point, attr_f64};
 use crate::shapes::{self, Deco, Kind};
 use std::fmt::Write;
 
@@ -244,6 +244,11 @@ impl W<'_> {
             }
         }
         writeln!(self.out, "{attrs}>{}</text>", escape(s)).ok();
+    }
+
+    fn label(&mut self, l: &LabelLayout, color: Option<&str>) {
+        let Label::Text(t) = &l.label;
+        self.text_label(t, l.pos, l.width, color);
     }
 
     fn polygon(&mut self, pts: &[Point], fill: &str, stroke: &str, extra: &str) {
@@ -900,6 +905,9 @@ pub fn render(g: &Graph, lay: &Layout, warnings: &mut Vec<String>) -> String {
         Point::new(lay.width + px, lay.height + py),
     ];
     w.polygon(&corners, &bgfill, " stroke=\"none\"", "");
+    if let Some(l) = &lay.label {
+        w.label(l, g.attrs.get("fontcolor"));
+    }
     // Nodes, each followed by the edges whose endpoints have both been drawn.
     let mut edges_at: Vec<Vec<usize>> = vec![Vec::new(); g.nodes.len()];
     for (i, e) in g.edges.iter().enumerate() {
@@ -925,6 +933,9 @@ pub fn render(g: &Graph, lay: &Layout, warnings: &mut Vec<String>) -> String {
             if nl.shape.kind != Kind::Point {
                 let inner = nl.width - 16.0;
                 w.text_label(t, nl.pos, inner.max(t.width), fontcolor);
+            }
+            if let Some(x) = &nl.xlabel {
+                w.label(x, fontcolor);
             }
             link_close(&mut w, link);
             writeln!(w.out, "</g>").ok();
@@ -999,6 +1010,20 @@ fn edge(w: &mut W, g: &Graph, lay: &Layout, e: usize) {
             .unwrap_or("normal")
             .to_string();
         arrow(w, ar, &name, size, &first_color, &arrow_extra);
+    }
+    let fc = a.get("fontcolor");
+    if let Some(l) = &el.label {
+        w.label(l, fc);
+    }
+    let lfc = a.get("labelfontcolor").or(fc);
+    if let Some(l) = &el.head_label {
+        w.label(l, lfc);
+    }
+    if let Some(l) = &el.tail_label {
+        w.label(l, lfc);
+    }
+    if let Some(l) = &el.xlabel {
+        w.label(l, fc);
     }
     link_close(w, link);
     writeln!(w.out, "</g>").ok();

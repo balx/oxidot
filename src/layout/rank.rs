@@ -42,7 +42,7 @@ struct Level {
     sets: Vec<(Kind, Vec<usize>)>,
 }
 
-fn solve(level: &Level) -> Vec<i64> {
+fn solve(level: &Level, scale: i64) -> Vec<i64> {
     let n = level.n;
     let mut uf = Uf((0..n).collect());
     let mut min_units: Vec<usize> = Vec::new();
@@ -152,7 +152,7 @@ fn solve(level: &Level) -> Vec<i64> {
             ns_edges.push(ns::Edge {
                 tail: m,
                 head: v,
-                minlen: if source { 1 } else { 0 },
+                minlen: if source { scale } else { 0 },
                 weight: 0,
             });
         }
@@ -162,7 +162,7 @@ fn solve(level: &Level) -> Vec<i64> {
             ns_edges.push(ns::Edge {
                 tail: v,
                 head: m,
-                minlen: if sink { 1 } else { 0 },
+                minlen: if sink { scale } else { 0 },
                 weight: 0,
             });
         }
@@ -182,17 +182,18 @@ fn set_kind(r: &str) -> Option<Kind> {
     })
 }
 
-/// Returns the rank of every real node (0-based).
+/// Returns the rank of every real node (0-based, doubled when edges have labels).
 pub fn rank(ctx: &Ctx) -> Vec<i32> {
     let g = ctx.g;
     let n = g.nodes.len();
+    let scale = if ctx.has_edge_labels { 2 } else { 1 };
     // Edges usable for ranking: (tail, head, minlen, weight).
     let redges: Vec<(NodeId, NodeId, i64, i64)> = g
         .edges
         .iter()
         .filter(|e| attr_bool(e.attrs.get("constraint")) != Some(false) && e.tail != e.head)
         .map(|e| {
-            let minlen = attr_f64(e.attrs.get("minlen")).unwrap_or(1.0).max(0.0) as i64;
+            let minlen = attr_f64(e.attrs.get("minlen")).unwrap_or(1.0).max(0.0) as i64 * scale;
             let weight = attr_f64(e.attrs.get("weight")).unwrap_or(1.0).max(0.0) as i64;
             (e.tail, e.head, minlen, weight)
         })
@@ -209,7 +210,7 @@ pub fn rank(ctx: &Ctx) -> Vec<i32> {
             level.sets.push((k, sg.nodes.clone()));
         }
     }
-    let mut r = solve(&level);
+    let mut r = solve(&level, scale);
     balance(ctx, &redges, &mut r);
     r.into_iter().map(|r| r as i32).collect()
 }
