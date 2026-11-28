@@ -1,10 +1,12 @@
 //! Edge routing (section 5): each edge gets a corridor of boxes through the ranks,
 //! a shortest polyline through the corridor (funnel algorithm), and a piecewise
-//! Bezier fitted inside the corridor. Then everything is clipped at node
-//! boundaries and given arrowheads.
+//! Bezier fitted inside the corridor. Then everything is mapped to the final
+//! orientation, clipped at node boundaries and given arrowheads.
 
 use super::order::{LGraph, LKind};
-use super::{Arrow, Ctx, EdgeLayout, Layout, NodeLayout, Point, Splines, attr_bool, attr_f64};
+use super::{
+    Arrow, Ctx, EdgeLayout, Layout, NodeLayout, Point, RankDir, Splines, attr_bool, attr_f64,
+};
 use crate::graph::{Attrs, NodeId};
 use crate::shapes::{self, Kind};
 
@@ -231,7 +233,7 @@ fn line_bezier(pts: &[P]) -> Vec<P> {
     out
 }
 
-/// Node outline used for clipping, relative to the center.
+/// Node outline used for clipping, in final orientation relative to the center.
 struct Clip {
     kind: ClipKind,
 }
@@ -439,7 +441,22 @@ fn edge_style(ctx: &Ctx, a: &Attrs) -> EdgeStyle {
     }
 }
 
+/// Final orientation mapping for layout-space points.
+struct Orient(RankDir);
+
+impl Orient {
+    fn map(&self, p: P) -> P {
+        match self.0 {
+            RankDir::TB => p,
+            RankDir::BT => P::new(p.x, -p.y),
+            RankDir::LR => P::new(p.y, p.x),
+            RankDir::RL => P::new(-p.y, p.x),
+        }
+    }
+}
+
 pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
+    let orient = Orient(ctx.s.rankdir);
     let g = ctx.g;
     let nr = lg.ranks.len();
     let mut above = vec![0.0f64; nr];
@@ -550,6 +567,7 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                     }
                 }
             }
+            let mut pts: Vec<P> = pts.into_iter().map(|p| orient.map(p)).collect();
             if chain.reversed {
                 pts.reverse();
             }
@@ -585,16 +603,19 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 pts.clear();
             }
             edges[e] = EdgeLayout {
-                points: pts,
+                points: pts.into_iter().map(|p| orient.map(p)).collect(),
                 ..Default::default()
             };
         }
     }
 
-    // Self loops on the right side of the node.
+    // Self loops on the right side of the node (layout orientation).
     for (n, list) in &lg.loops {
         let nd = &lg.nodes[*n];
-        let (w, h) = (ctx.nodes[*n].width, ctx.nodes[*n].height);
+        let (w, h) = ctx.layout_size(*n);
+        let sd = ctx.side();
+        // Build the loop on the +x side, then mirror for the other side.
+        let mx = |x: f64| nd.x + sd * (x - nd.x);
         let right = nd.x + w / 2.0;
         for (i, &e) in list.iter().enumerate() {
             let reach = 18.0 * (i + 1) as f64;
@@ -609,19 +630,21 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
                 (right + reach * 0.6, nd.y + dy * 0.95),
                 (nd.x + w / 2.0 * 0.6, nd.y + dy),
             ];
+            let pts_l: Vec<P> = raw.iter().map(|&(x, y)| P::new(mx(x), y)).collect();
             edges[e] = EdgeLayout {
                 points: if ctx.s.splines == Splines::None {
                     Vec::new()
                 } else {
-                    raw.iter().map(|&(x, y)| P::new(x, y)).collect()
+                    pts_l.into_iter().map(|p| orient.map(p)).collect()
                 },
                 ..Default::default()
             };
         }
     }
 
+    // Node positions in final orientation.
     let real_pos: Vec<P> = (0..g.nodes.len())
-        .map(|n| P::new(lg.nodes[n].x, lg.nodes[n].y))
+        .map(|n| orient.map(P::new(lg.nodes[n].x, lg.nodes[n].y)))
         .collect();
 
     // Clip and arrowheads.
@@ -701,7 +724,12 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     }
     for (n, &info_w) in nodes.iter().zip(&loop_widths) {
         if info_w != 0.0 {
-            grow(n.pos.x + n.width / 2.0 + info_w, n.pos.y);
+            let ext = orient.map(P::new(info_w, 0.0));
+            let (hw, hh) = (n.width / 2.0, n.height / 2.0);
+            grow(
+                n.pos.x + ext.x + hw * ext.x.signum(),
+                n.pos.y + ext.y + hh * ext.y.signum(),
+            );
         }
     }
     for e in &edges {
@@ -741,11 +769,16 @@ pub fn finish(mut ctx: Ctx, lg: LGraph) -> Layout {
     }
 }
 
-/// Extra extent of self loops per node, to the right of the node.
+/// Extra extent of self loops per node (signed along the order axis).
 fn ctx_loop_widths(lg: &LGraph, ctx: &Ctx) -> Vec<f64> {
     let mut w = vec![0.0; ctx.g.nodes.len()];
     for (n, _) in &lg.loops {
-        w[*n] = lg.nodes[*n].rw - ctx.nodes[*n].width / 2.0;
+        let half = ctx.layout_size(*n).0 / 2.0;
+        w[*n] = if ctx.side() > 0.0 {
+            lg.nodes[*n].rw - half
+        } else {
+            -(lg.nodes[*n].lw - half)
+        };
     }
     w
 }

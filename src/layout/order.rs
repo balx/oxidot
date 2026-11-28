@@ -14,7 +14,7 @@ pub enum LKind {
 pub struct LNode {
     pub kind: LKind,
     pub rank: usize,
-    /// Half extents (left/right of x, above/below y).
+    /// Half extents in layout orientation (left/right of x, above/below y).
     pub lw: f64,
     pub rw: f64,
     pub ht_above: f64,
@@ -102,7 +102,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         constraints: Vec::new(),
     };
     for (n, &r) in ranks.iter().enumerate() {
-        let (w, h) = (ctx.nodes[n].width, ctx.nodes[n].height);
+        let (w, h) = ctx.layout_size(n);
         lg.add_node(LNode {
             kind: LKind::Real(n),
             rank: r as usize,
@@ -204,7 +204,11 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
     // Self loops widen their node on the right.
     for (n, edges) in &lg.loops {
         let w = 18.0 * edges.len() as f64;
-        lg.nodes[*n].rw += w;
+        if ctx.side() > 0.0 {
+            lg.nodes[*n].rw += w;
+        } else {
+            lg.nodes[*n].lw += w;
+        }
         ctx.nodes[*n].loop_width = w;
     }
     // Flat edge constraints: tail left of head, skipping ones that would form cycles.

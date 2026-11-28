@@ -7,7 +7,7 @@ mod position;
 mod rank;
 mod splines;
 
-use crate::graph::{Graph, html_value};
+use crate::graph::{Graph, NodeId, html_value};
 use crate::label::{Subst, TextLabel};
 use crate::shapes::{Kind, Shape};
 use crate::text::Font;
@@ -84,6 +84,20 @@ pub struct Layout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankDir {
+    TB,
+    LR,
+    BT,
+    RL,
+}
+
+impl RankDir {
+    pub fn horizontal(self) -> bool {
+        matches!(self, RankDir::LR | RankDir::RL)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Splines {
     Spline,
     Line,
@@ -105,6 +119,7 @@ pub(crate) fn attr_bool(v: Option<&str>) -> Option<bool> {
 
 /// Settings read from graph attributes.
 pub(crate) struct Settings {
+    pub rankdir: RankDir,
     pub nodesep: f64,
     pub ranksep: f64,
     pub splines: Splines,
@@ -115,9 +130,10 @@ pub(crate) struct Settings {
 pub(crate) struct NodeInfo {
     pub shape: Shape,
     pub label: Label,
+    /// Final width/height (not swapped for rankdir).
     pub width: f64,
     pub height: f64,
-    /// Extra width on the right for self loops.
+    /// Extra width on the right for self loops (layout orientation).
     pub loop_width: f64,
 }
 
@@ -126,6 +142,28 @@ pub(crate) struct Ctx<'a> {
     pub s: Settings,
     pub nodes: Vec<NodeInfo>,
     pub warnings: Vec<String>,
+}
+
+impl Ctx<'_> {
+    /// Node size in layout orientation: (extent across ranks, extent along ranks).
+    pub fn layout_size(&self, n: NodeId) -> (f64, f64) {
+        let info = &self.nodes[n];
+        if self.s.rankdir.horizontal() {
+            (info.height, info.width)
+        } else {
+            (info.width, info.height)
+        }
+    }
+
+    /// Side of the order axis where self loops go: +1 (right in
+    /// TB/BT) or -1 (which ends up above the edge in LR/RL, as in dot).
+    pub fn side(&self) -> f64 {
+        if self.s.rankdir.horizontal() {
+            -1.0
+        } else {
+            1.0
+        }
+    }
 }
 
 pub(crate) fn node_font(attrs: &crate::graph::Attrs) -> Font {
@@ -260,6 +298,12 @@ fn prepare_nodes(g: &Graph, warnings: &mut Vec<String>) -> Vec<NodeInfo> {
 
 fn settings(g: &Graph) -> Settings {
     let a = &g.attrs;
+    let rankdir = match a.get("rankdir").map(|s| s.to_ascii_uppercase()) {
+        Some(ref s) if s == "LR" => RankDir::LR,
+        Some(ref s) if s == "BT" => RankDir::BT,
+        Some(ref s) if s == "RL" => RankDir::RL,
+        _ => RankDir::TB,
+    };
     let splines = match a.get("splines").map(|s| s.to_ascii_lowercase()) {
         Some(s) if s == "line" || s == "false" || s == "no" => Splines::Line,
         Some(s) if s == "polyline" || s == "ortho" => Splines::Polyline,
@@ -276,6 +320,7 @@ fn settings(g: &Graph) -> Settings {
         .map(|x| (x * 72.0).max(0.02 * 72.0))
         .unwrap_or(36.0);
     Settings {
+        rankdir,
         nodesep: attr_f64(a.get("nodesep"))
             .map(|x| (x * 72.0).max(0.02 * 72.0))
             .unwrap_or(18.0),

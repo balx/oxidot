@@ -263,7 +263,7 @@ fn balance(ctx: &Ctx, lg: &mut LGraph) {
     }
 }
 
-/// Assigns y (top rank at the smallest y): each rank is
+/// Assigns y (in layout orientation, top rank at the smallest y): each rank is
 /// as tall as its tallest node, and ranks are `ranksep` apart.
 fn ycoords(ctx: &Ctx, lg: &mut LGraph) {
     let nr = lg.ranks.len();
