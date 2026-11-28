@@ -15,10 +15,38 @@ pub struct CBox {
     pub used: bool,
 }
 
+/// Above this many layered nodes, x coordinates use Brandes-Koepf (linear time)
+/// instead of network simplex (dot's method, which is superlinear).
+const NS_LIMIT: usize = 2500;
+
 pub fn position(ctx: &Ctx, lg: &mut LGraph) {
-    xcoords(ctx, lg);
+    if lg.nodes.len() > NS_LIMIT {
+        super::bk::xcoords(ctx, lg);
+    } else {
+        xcoords(ctx, lg);
+        ycoords(ctx, lg);
+        balance(ctx, lg);
+        return;
+    }
     ycoords(ctx, lg);
-    balance(ctx, lg);
+}
+
+/// Minimum distance between the centers of rank neighbors u (left) and v,
+/// including the margins of clusters that separate them.
+pub fn separation(ctx: &Ctx, lg: &LGraph, u: usize, v: usize) -> f64 {
+    let (pu, pv) = (&lg.paths[u], &lg.paths[v]);
+    let k = pu.iter().zip(pv.iter()).take_while(|(a, b)| a == b).count();
+    let margins: f64 = pu[k..].iter().map(|&c| ctx.clusters[c].margin).sum::<f64>()
+        + pv[k..]
+            .iter()
+            .map(|&c| ctx.clusters[c].margin + cluster_label_across(ctx, c))
+            .sum::<f64>();
+    let s = if is_real(lg, u) && is_real(lg, v) {
+        ctx.s.nodesep
+    } else {
+        ctx.s.nodesep / 2.0
+    };
+    lg.nodes[u].rw + lg.nodes[v].lw + s + margins
 }
 
 fn is_real(lg: &LGraph, v: usize) -> bool {

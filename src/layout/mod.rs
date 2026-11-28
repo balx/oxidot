@@ -1,6 +1,7 @@
 //! The `dot` layered layout: rank assignment, crossing minimization, coordinate
 //! assignment and spline routing (Gansner, Koutsofios, North, Vo 1993).
 
+mod bk;
 pub mod ns;
 mod order;
 mod position;
@@ -539,9 +540,23 @@ pub fn layout(g: &Graph) -> Layout {
         warnings,
         has_edge_labels,
     };
+    let timing = std::env::var_os("OXIDOT_TIMING").is_some();
+    // Instant::now is unavailable on wasm32-unknown-unknown, so only read the clock on request.
+    let t0 = timing.then(std::time::Instant::now);
+    let lap = |name: &str| {
+        if let Some(t0) = t0 {
+            eprintln!("{name}: {:?}", t0.elapsed());
+        }
+    };
     let ranks = rank::rank(&ctx);
+    lap("rank");
     let mut lg = order::build(&mut ctx, &ranks);
+    lap("build");
     order::mincross(&ctx, &mut lg);
+    lap("mincross");
     position::position(&ctx, &mut lg);
-    splines::finish(ctx, lg)
+    lap("position");
+    let out = splines::finish(ctx, lg);
+    lap("splines");
+    out
 }

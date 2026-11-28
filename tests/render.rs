@@ -102,6 +102,26 @@ fn unknown_values_warn_but_render() {
     assert!(err.contains("nosuchcolor is not a known color"), "{err}");
 }
 
+#[test]
+fn large_graph_lays_out() {
+    // A wide layered graph with 3000 nodes (the release benchmarks go to 10k).
+    let mut src = String::from("digraph {\n");
+    let width = 30;
+    for i in 0..3000 {
+        for k in 1..=2 {
+            let j = ((i / width) + k) * width + (i * 7 + k * 13) % width;
+            if j < 3000 {
+                src.push_str(&format!("n{i} -> n{j};\n"));
+            }
+        }
+    }
+    src.push('}');
+    let g = oxidot::parse(&src).unwrap();
+    let lay = oxidot::layout(&g);
+    assert_eq!(lay.nodes.len(), 3000);
+    assert!(lay.edges.iter().all(|e| e.points.len() >= 4));
+}
+
 fn bez(c: &[oxidot::layout::Point], t: f64) -> (f64, f64) {
     let mt = 1.0 - t;
     let (a, b, cc, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);

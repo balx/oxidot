@@ -820,7 +820,8 @@ fn pair_crossings(a: &[(usize, usize)], b: &[(usize, usize)]) -> (usize, usize) 
 
 fn transpose(lg: &mut LGraph, cons: &std::collections::HashSet<(usize, usize)>, reverse: bool) {
     let nranks = lg.ranks.len();
-    let max_passes = 12;
+    // Large graphs get fewer passes: each pass is linear in the graph size.
+    let max_passes = if lg.nodes.len() > 4000 { 4 } else { 12 };
     let mut candidate = vec![true; nranks];
     let mut passes = 0;
     type Keys = [Vec<(usize, usize)>; 2];
@@ -884,17 +885,26 @@ const MIN_QUIT: usize = 8;
 /// Minimizes crossings from several initial orders (depth- and breadth-first,
 /// from the sources and from the sinks) and keeps the best result.
 pub fn mincross(ctx: &Ctx, lg: &mut LGraph) {
-    let starts: &[(bool, bool)] = &[(false, false), (true, false), (false, true), (true, true)];
+    let starts: &[(bool, bool)] = if lg.nodes.len() > 4000 {
+        &[(false, false)]
+    } else {
+        &[(false, false), (true, false), (false, true), (true, true)]
+    };
+    let iters = if starts.len() > 1 {
+        MAX_ITER
+    } else {
+        MAX_ITER / 2
+    };
     let run = |&(bfs, bottom): &(bool, bool)| {
         let mut l = lg.clone();
         init_order(&mut l, bfs, bottom);
-        let c = refine(ctx, &mut l, MAX_ITER, MIN_QUIT);
+        let c = refine(ctx, &mut l, iters, MIN_QUIT);
         (c, l.ranks, l.cl_rank)
     };
     // The starts are independent: run them on threads where there are threads
     // and the graph is big enough to pay for them. Ties go to the earlier start,
     // so the result does not depend on scheduling.
-    let parallel = cfg!(not(target_arch = "wasm32")) && lg.nodes.len() >= 64;
+    let parallel = cfg!(not(target_arch = "wasm32")) && starts.len() > 1 && lg.nodes.len() >= 64;
     let results: Vec<(usize, Vec<Vec<usize>>, Vec<usize>)> = if parallel {
         std::thread::scope(|sc| {
             let handles: Vec<_> = starts.iter().map(|st| sc.spawn(move || run(st))).collect();
