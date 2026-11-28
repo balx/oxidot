@@ -119,8 +119,8 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/balx/oxidot/releases/la
 # Windows (PowerShell)
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/balx/oxidot/releases/latest/download/oxidot-installer.ps1 | iex"
 
-# from source
-cargo install --git https://github.com/balx/oxidot
+# from crates.io
+cargo install oxidot
 ```
 
 The repo has a Nix flake with everything used for development, including the
@@ -157,7 +157,7 @@ build: render the SVG with any SVG tool (`rsvg-convert`, a browser, resvg).
 
 ```toml
 [dependencies]
-oxidot = { git = "https://github.com/balx/oxidot" }
+oxidot = "0.1"
 ```
 
 ```rust
