@@ -23,7 +23,8 @@ oxidot is written from the published papers (Gansner, Koutsofios, North,
 Vo: *A Technique for Drawing Directed Graphs*, 1993; Brandes and Köpf: *Fast
 and Simple Horizontal Coordinate Assignment*, 2001), the public DOT language
 and attribute documentation, and black-box comparison with `dot` output. No
-Graphviz source code was read or ported.
+Graphviz source code was read or ported. The color tables are generated from
+the public color documentation page by `scripts/gen_colors.py`.
 
 ## License
 
