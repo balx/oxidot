@@ -1,5 +1,5 @@
-//! Layered graph construction (virtual nodes for long edges) and the initial
-//! order of the nodes within their ranks (section 3).
+//! Layered graph construction (virtual nodes for long edges) and
+//! crossing minimization: weighted median sweeps plus transposition (section 3).
 
 use super::Ctx;
 use crate::graph::{EdgeId, NodeId};
@@ -28,6 +28,8 @@ pub struct LNode {
 pub struct LEdge {
     pub tail: usize,
     pub head: usize,
+    /// Number of original edges this layered edge stands for.
+    pub count: usize,
 }
 
 /// A routed edge path through the layers: original edges sharing it are parallel
@@ -58,6 +60,8 @@ pub struct LGraph {
     pub chains: Vec<Chain>,
     pub flats: Vec<Flat>,
     pub loops: Vec<(NodeId, Vec<EdgeId>)>,
+    /// Same-rank ordering constraints: (left, right) layered nodes.
+    pub constraints: Vec<(usize, usize)>,
 }
 
 impl LGraph {
@@ -75,6 +79,10 @@ impl LGraph {
         self.edges.push(e);
         id
     }
+
+    fn pos(&self, v: usize) -> usize {
+        self.nodes[v].order
+    }
 }
 
 /// Builds the layered graph from real-node ranks.
@@ -90,6 +98,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         chains: Vec::new(),
         flats: Vec::new(),
         loops: Vec::new(),
+        constraints: Vec::new(),
     };
     for (n, &r) in ranks.iter().enumerate() {
         let (w, h) = (ctx.nodes[n].width, ctx.nodes[n].height);
@@ -142,6 +151,12 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         // Parallel edges between the same two nodes share one chain.
         if let Some(&c) = merge.get(&(up, low)) {
             lg.chains[c].edges.push(ei);
+            for k in 0..lg.chains[c].nodes.len() - 1 {
+                let (a, b) = (lg.chains[c].nodes[k], lg.chains[c].nodes[k + 1]);
+                if let Some(&le) = lg.out[a].iter().find(|&&le| lg.edges[le].head == b) {
+                    lg.edges[le].count += 1;
+                }
+            }
             continue;
         }
         let chain_id = lg.chains.len();
@@ -166,6 +181,7 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
             lg.add_edge(LEdge {
                 tail: nodes[k],
                 head: nodes[k + 1],
+                count: 1,
             });
         }
         merge.insert((up, low), chain_id);
@@ -181,7 +197,87 @@ pub fn build(ctx: &mut Ctx, ranks: &[i32]) -> LGraph {
         lg.nodes[*n].rw += w;
         ctx.nodes[*n].loop_width = w;
     }
+    // Flat edge constraints: tail left of head, skipping ones that would form cycles.
+    let flat_pairs: Vec<(usize, usize)> = lg.flats.iter().map(|f| (f.tail, f.head)).collect();
+    for (t, h) in flat_pairs {
+        add_constraint(&mut lg, t, h);
+    }
+    if ctx.s.ordering_out {
+        for v in 0..g.nodes.len() {
+            let heads: Vec<usize> = lg.out[v].iter().map(|&e| lg.edges[e].head).collect();
+            for w in heads.windows(2) {
+                if w[0] != w[1] {
+                    add_constraint(&mut lg, w[0], w[1]);
+                }
+            }
+        }
+    }
     lg
+}
+
+fn add_constraint(lg: &mut LGraph, a: usize, b: usize) {
+    // Reject if b already reaches a (would form a cycle).
+    let mut stack = vec![b];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(x) = stack.pop() {
+        if x == a {
+            return;
+        }
+        if seen.insert(x) {
+            for &(l, r) in &lg.constraints {
+                if l == x {
+                    stack.push(r);
+                }
+            }
+        }
+    }
+    if !lg.constraints.contains(&(a, b)) {
+        lg.constraints.push((a, b));
+    }
+}
+
+/// Weighted crossings between rank r and r+1 (Barth-Mutzel accumulator tree).
+fn crossings_between(lg: &LGraph, r: usize) -> usize {
+    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+    for &v in &lg.ranks[r] {
+        for &e in &lg.out[v] {
+            let ed = &lg.edges[e];
+            pairs.push((lg.pos(v), lg.pos(ed.head), ed.count));
+        }
+    }
+    if pairs.len() < 2 {
+        return 0;
+    }
+    pairs.sort_unstable();
+    // Compress head keys to indices for the accumulator tree.
+    let mut heads: Vec<usize> = pairs.iter().map(|p| p.1).collect();
+    heads.sort_unstable();
+    heads.dedup();
+    let n = heads.len().max(1);
+    let mut size = 1;
+    while size < n {
+        size *= 2;
+    }
+    let mut tree = vec![0usize; 2 * size];
+    let mut total = 0;
+    for &(_, h, w) in &pairs {
+        let mut idx = heads.binary_search(&h).expect("head key") + size;
+        tree[idx] += w;
+        while idx > 1 {
+            if idx % 2 == 0 {
+                total += tree[idx + 1] * w;
+            }
+            idx /= 2;
+            tree[idx] += w;
+        }
+    }
+    total
+}
+
+pub fn total_crossings(lg: &LGraph) -> usize {
+    (0..lg.ranks.len().saturating_sub(1))
+        .map(|r| crossings_between(lg, r))
+        .sum()
 }
 
 fn set_orders(lg: &mut LGraph) {
@@ -193,27 +289,39 @@ fn set_orders(lg: &mut LGraph) {
     }
 }
 
-/// Initial order: depth-first search from the sources in input order (section 3,
-/// init_order). A node is appended to its rank when first visited, so nodes
-/// reached from the same parent end up next to each other.
-pub fn init_order(lg: &mut LGraph) {
+/// Initial order: depth-first search from nodes in input order (section 3, init_order).
+fn init_order(lg: &mut LGraph, bfs: bool, from_bottom: bool) {
     for r in &mut lg.ranks {
         r.clear();
     }
     let n = lg.nodes.len();
     let mut seen = vec![false; n];
+    // Start from nodes without in-edges first so top-down structure is followed.
     let mut flat_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for f in &lg.flats {
         flat_adj[f.tail].push(f.head);
         flat_adj[f.head].push(f.tail);
     }
-    // Start from nodes without in-edges first so top-down structure is followed.
-    let source = |v: usize| lg.inn[v].is_empty();
-    let mut roots: Vec<usize> = (0..n).filter(|&v| source(v)).collect();
-    roots.extend((0..n).filter(|&v| !source(v)));
+    // Start from sources (or sinks when sweeping from the bottom).
+    let first = |v: usize| {
+        if from_bottom {
+            lg.out[v].is_empty()
+        } else {
+            lg.inn[v].is_empty()
+        }
+    };
+    let mut roots: Vec<usize> = (0..n).filter(|&v| first(v)).collect();
+    roots.extend((0..n).filter(|&v| !first(v)));
     for root in roots {
-        let mut stack = vec![root];
-        while let Some(v) = stack.pop() {
+        if seen[root] {
+            continue;
+        }
+        let mut stack = std::collections::VecDeque::from([root]);
+        while let Some(v) = if bfs {
+            stack.pop_front()
+        } else {
+            stack.pop_back()
+        } {
             if seen[v] {
                 continue;
             }
@@ -224,12 +332,325 @@ pub fn init_order(lg: &mut LGraph) {
             // Flat neighbors first so they end up adjacent in their rank, then
             // out-edges in input order, then in-edges.
             next.extend(flat_adj[v].iter().copied());
-            next.extend(lg.out[v].iter().map(|&e| lg.edges[e].head));
-            next.extend(lg.inn[v].iter().map(|&e| lg.edges[e].tail));
+            let down = lg.out[v].iter().map(|&e| lg.edges[e].head);
+            let up = lg.inn[v].iter().map(|&e| lg.edges[e].tail);
+            if from_bottom {
+                next.extend(up);
+                next.extend(down);
+            } else {
+                next.extend(down);
+                next.extend(up);
+            }
             next.retain(|&u| !seen[u]);
-            // A stack visits the last pushed first.
-            stack.extend(next.into_iter().rev());
+            if bfs {
+                stack.extend(next);
+            } else {
+                // A stack visits the last pushed first.
+                stack.extend(next.into_iter().rev());
+            }
         }
     }
     set_orders(lg);
+}
+
+fn median(mut p: Vec<f64>) -> Option<f64> {
+    if p.is_empty() {
+        return None;
+    }
+    p.sort_by(|a, b| a.total_cmp(b));
+    let m = p.len() / 2;
+    if p.len() % 2 == 1 {
+        return Some(p[m]);
+    }
+    if p.len() == 2 {
+        return Some((p[0] + p[1]) / 2.0);
+    }
+    let left = p[m - 1] - p[0];
+    let right = p[p.len() - 1] - p[m];
+    if left + right == 0.0 {
+        Some((p[m - 1] + p[m]) / 2.0)
+    } else {
+        Some((p[m - 1] * right + p[m] * left) / (left + right))
+    }
+}
+
+/// Reorders a rank so that same-rank constraints (flat edges) hold, staying as close
+/// as possible to the current order.
+fn apply_constraints(lg: &mut LGraph, r: usize, cons_by_rank: &[Vec<(usize, usize)>]) {
+    let cons = &cons_by_rank[r];
+    if cons.is_empty() {
+        return;
+    }
+    let list = lg.ranks[r].clone();
+    let idx: std::collections::HashMap<usize, usize> =
+        list.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let mut indeg = vec![0usize; list.len()];
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); list.len()];
+    for &(a, b) in cons {
+        let (ia, ib) = (idx[&a], idx[&b]);
+        succ[ia].push(ib);
+        indeg[ib] += 1;
+    }
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = (0..list.len())
+        .filter(|&i| indeg[i] == 0)
+        .map(std::cmp::Reverse)
+        .collect();
+    let mut out = Vec::with_capacity(list.len());
+    while let Some(std::cmp::Reverse(i)) = heap.pop() {
+        out.push(list[i]);
+        for &j in &succ[i] {
+            indeg[j] -= 1;
+            if indeg[j] == 0 {
+                heap.push(std::cmp::Reverse(j));
+            }
+        }
+    }
+    if out.len() == list.len() {
+        lg.ranks[r] = out;
+        for (i, &v) in lg.ranks[r].iter().enumerate() {
+            lg.nodes[v].order = i;
+        }
+    }
+}
+
+/// Sorts rank r by `keys`: nodes with a key are sorted among the positions of
+/// keyed nodes; nodes without one (no neighbors on that side) stay where they are.
+fn sort_rank(lg: &mut LGraph, r: usize, keys: &[Option<f64>]) {
+    let list = lg.ranks[r].clone();
+    let slots: Vec<usize> = (0..list.len())
+        .filter(|&i| keys[list[i]].is_some())
+        .collect();
+    let mut keyed: Vec<usize> = slots.iter().map(|&i| list[i]).collect();
+    keyed.sort_by(|&a, &b| keys[a].unwrap().total_cmp(&keys[b].unwrap()));
+    for (slot, v) in slots.into_iter().zip(keyed) {
+        lg.ranks[r][slot] = v;
+    }
+    for (i, &v) in lg.ranks[r].iter().enumerate() {
+        lg.nodes[v].order = i;
+    }
+}
+
+/// Sorted neighbor keys of x towards one neighboring rank.
+fn neighbor_keys(lg: &LGraph, x: usize, down: bool, buf: &mut Vec<(usize, usize)>) {
+    buf.clear();
+    let list = if down { &lg.out[x] } else { &lg.inn[x] };
+    buf.extend(list.iter().map(|&e| {
+        let ed = &lg.edges[e];
+        let k = if down {
+            lg.pos(ed.head)
+        } else {
+            lg.pos(ed.tail)
+        };
+        (k, ed.count)
+    }));
+    if buf.len() > 1 {
+        buf.sort_unstable();
+    }
+}
+
+/// Crossings between sorted neighbor key lists of u and v towards one rank:
+/// (with u left of v, with v left of u).
+fn pair_crossings(a: &[(usize, usize)], b: &[(usize, usize)]) -> (usize, usize) {
+    if a.is_empty() || b.is_empty() {
+        return (0, 0);
+    }
+    // uv: pairs with pa > pb; vu: pairs with pa < pb.
+    let (mut uv, mut vu) = (0, 0);
+    let (mut j, mut acc_lt) = (0, 0);
+    let mut k = 0;
+    let mut acc_le = 0;
+    let total_b: usize = b.iter().map(|x| x.1).sum();
+    for &(pa, wa) in a {
+        while j < b.len() && b[j].0 < pa {
+            acc_lt += b[j].1;
+            j += 1;
+        }
+        while k < b.len() && b[k].0 <= pa {
+            acc_le += b[k].1;
+            k += 1;
+        }
+        uv += wa * acc_lt;
+        vu += wa * (total_b - acc_le);
+    }
+    (uv, vu)
+}
+
+fn transpose(lg: &mut LGraph, cons: &std::collections::HashSet<(usize, usize)>, reverse: bool) {
+    let nranks = lg.ranks.len();
+    let max_passes = 12;
+    let mut candidate = vec![true; nranks];
+    let mut passes = 0;
+    type Keys = [Vec<(usize, usize)>; 2];
+    let (mut a, mut b): (Keys, Keys) = Default::default();
+    while candidate.iter().any(|&c| c) && passes < max_passes {
+        passes += 1;
+        let mut next = vec![false; nranks];
+        for r in 0..nranks {
+            if !candidate[r] {
+                continue;
+            }
+            // Neighbor key lists ([down, up]) of the left node of the current
+            // pair, carried over from the previous pair.
+            let mut left_of: Option<usize> = None;
+            for i in 0..lg.ranks[r].len().saturating_sub(1) {
+                let (v, w) = (lg.ranks[r][i], lg.ranks[r][i + 1]);
+                if !cons.is_empty() && cons.contains(&(v, w)) {
+                    continue;
+                }
+                if left_of != Some(v) {
+                    neighbor_keys(lg, v, true, &mut a[0]);
+                    neighbor_keys(lg, v, false, &mut a[1]);
+                }
+                neighbor_keys(lg, w, true, &mut b[0]);
+                neighbor_keys(lg, w, false, &mut b[1]);
+                let (d0, d1) = pair_crossings(&a[0], &b[0]);
+                let (u0, u1) = pair_crossings(&a[1], &b[1]);
+                let c = (d0 + u0, d1 + u1);
+                let (c0, c1) = c;
+                if c1 < c0 || (reverse && c1 == c0 && c0 > 0) {
+                    lg.ranks[r].swap(i, i + 1);
+                    lg.nodes[v].order = i + 1;
+                    lg.nodes[w].order = i;
+                    // v moves right and is the next pair's left node; its lists
+                    // (positions of its neighbors) did not change.
+                    left_of = Some(v);
+                    if c1 < c0 {
+                        next[r] = true;
+                        if r > 0 {
+                            next[r - 1] = true;
+                        }
+                        if r + 1 < nranks {
+                            next[r + 1] = true;
+                        }
+                    }
+                } else {
+                    std::mem::swap(&mut a, &mut b);
+                    left_of = Some(w);
+                }
+            }
+        }
+        candidate = next;
+    }
+}
+
+const MAX_ITER: usize = 24;
+const MIN_QUIT: usize = 8;
+
+/// Minimizes crossings from several initial orders (depth- and breadth-first,
+/// from the sources and from the sinks) and keeps the best result.
+pub fn mincross(lg: &mut LGraph) {
+    let starts: &[(bool, bool)] = &[(false, false), (true, false), (false, true), (true, true)];
+    let run = |&(bfs, bottom): &(bool, bool)| {
+        let mut l = lg.clone();
+        init_order(&mut l, bfs, bottom);
+        let c = refine(&mut l, MAX_ITER, MIN_QUIT);
+        (c, l.ranks)
+    };
+    // The starts are independent: run them on threads where there are threads
+    // and the graph is big enough to pay for them. Ties go to the earlier start,
+    // so the result does not depend on scheduling.
+    let parallel = cfg!(not(target_arch = "wasm32")) && lg.nodes.len() >= 64;
+    let results: Vec<(usize, Vec<Vec<usize>>)> = if parallel {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = starts.iter().map(|st| sc.spawn(move || run(st))).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("mincross thread"))
+                .collect()
+        })
+    } else {
+        let mut out = Vec::new();
+        for st in starts {
+            let r = run(st);
+            let done = r.0 == 0;
+            out.push(r);
+            if done {
+                break;
+            }
+        }
+        out
+    };
+    let (_, ranks) = results
+        .into_iter()
+        .reduce(|best, r| if r.0 < best.0 { r } else { best })
+        .expect("at least one start");
+    lg.ranks = ranks;
+    set_orders(lg);
+}
+
+/// Median/transpose iterations from the current order; returns the crossings.
+fn refine(lg: &mut LGraph, max_iter: usize, min_quit: usize) -> usize {
+    let nranks = lg.ranks.len();
+    let mut cons_by_rank: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nranks];
+    for &(a, b) in &lg.constraints {
+        cons_by_rank[lg.nodes[a].rank].push((a, b));
+    }
+    let cons: std::collections::HashSet<(usize, usize)> = lg.constraints.iter().copied().collect();
+    for r in 0..nranks {
+        apply_constraints(lg, r, &cons_by_rank);
+    }
+    // (flat neighbor, this node comes after it)
+    let mut flat_nb: Vec<Vec<(usize, bool)>> = vec![Vec::new(); lg.nodes.len()];
+    for f in &lg.flats {
+        flat_nb[f.head].push((f.tail, true));
+        flat_nb[f.tail].push((f.head, false));
+    }
+    let mut best = lg.ranks.clone();
+    let mut best_cross = total_crossings(lg);
+    if best_cross == 0 {
+        return 0;
+    }
+    let mut stale = 0;
+    for iter in 0..max_iter {
+        let down = iter % 2 == 0;
+        let rank_seq: Vec<usize> = if down {
+            (1..nranks).collect()
+        } else {
+            (0..nranks.saturating_sub(1)).rev().collect()
+        };
+        let mut keys: Vec<Option<f64>> = vec![None; lg.nodes.len()];
+        for r in rank_seq {
+            for &v in &lg.ranks[r] {
+                let adj = if down { &lg.inn[v] } else { &lg.out[v] };
+                let p: Vec<f64> = adj
+                    .iter()
+                    .map(|&e| {
+                        let ed = &lg.edges[e];
+                        let u = if down { ed.tail } else { ed.head };
+                        lg.pos(u) as f64
+                    })
+                    .collect();
+                keys[v] = median(p);
+            }
+            // Nodes attached only by flat edges follow their flat neighbor.
+            for &v in &lg.ranks[r] {
+                if keys[v].is_none() {
+                    for &(u, after) in &flat_nb[v] {
+                        if let Some(k) = keys[u] {
+                            keys[v] = Some(k + if after { 0.01 } else { -0.01 });
+                            break;
+                        }
+                    }
+                }
+            }
+            sort_rank(lg, r, &keys);
+            apply_constraints(lg, r, &cons_by_rank);
+        }
+        transpose(lg, &cons, iter % 4 >= 2);
+        let c = total_crossings(lg);
+        if c < best_cross {
+            best = lg.ranks.clone();
+            best_cross = c;
+            stale = 0;
+        } else {
+            stale += 1;
+        }
+        if best_cross == 0 || stale >= min_quit {
+            break;
+        }
+    }
+    lg.ranks = best;
+    set_orders(lg);
+    transpose(lg, &cons, false);
+    total_crossings(lg)
 }

@@ -99,6 +99,7 @@ pub(crate) fn attr_bool(v: Option<&str>) -> Option<bool> {
 pub(crate) struct Settings {
     pub nodesep: f64,
     pub ranksep: f64,
+    pub ordering_out: bool,
 }
 
 /// Information about one real node used during layout.
@@ -264,6 +265,9 @@ fn settings(g: &Graph) -> Settings {
             .map(|x| (x * 72.0).max(0.02 * 72.0))
             .unwrap_or(18.0),
         ranksep,
+        ordering_out: a
+            .get("ordering")
+            .is_some_and(|o| o.eq_ignore_ascii_case("out")),
     }
 }
 
@@ -280,7 +284,7 @@ pub fn layout(g: &Graph) -> Layout {
     };
     let ranks = rank::rank(&ctx);
     let mut lg = order::build(&mut ctx, &ranks);
-    order::init_order(&mut lg);
+    order::mincross(&mut lg);
     position::position(&ctx, &mut lg);
     splines::finish(ctx, lg)
 }
